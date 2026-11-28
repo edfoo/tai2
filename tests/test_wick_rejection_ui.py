@@ -40,7 +40,13 @@ class TestRiskSummary:
         text = wick_rejection_risk_summary(_cfg(), guards, 100.0)
         assert "× 3× = position 60.00 USDT (clamped from 5×" in text
         assert "11.67% price" in text
-        assert "max_position_pct 0.4 × equity = 40.00 USDT cap → position cut to 40.00 USDT" in text
+        # The cap is on margin (20 ≤ 40), not on the 60 USDT position.
+        assert "max_position_pct 40% × equity = 40.00 USDT margin cap → OK" in text
+
+    def test_position_cap_cuts_margin(self) -> None:
+        guards = {"min_leverage": 1, "max_leverage": 3, "max_position_pct": 0.1}
+        text = wick_rejection_risk_summary(_cfg(), guards, 100.0)
+        assert "10.00 USDT margin cap → position cut to 10.00 × 3 = 30.00 USDT" in text
 
     def test_total_margin_cap_limits_positions(self) -> None:
         text = wick_rejection_risk_summary(_cfg(max_total_margin_pct=30.0), WIDE, 100.0)

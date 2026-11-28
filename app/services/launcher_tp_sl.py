@@ -448,9 +448,16 @@ def wick_rejection_risk_summary(
         lines.append("Emergency stop: OFF — the loss is limited only by the time stop and liquidation")
     max_pos = _extract_float(guards.get("max_position_pct"))
     if max_pos and max_pos > 0 and equity:
+        # Self-sized strategies are capped on margin (handle_llm_decision /
+        # backtest compute_order_size(leverage=)).
         cap = max_pos * equity
-        verdict = "OK" if notional <= cap + 1e-9 else f"position cut to {cap:,.2f} USDT"
-        lines.append(f"Guardrail max_position_pct {max_pos:g} × equity = {cap:,.2f} USDT cap → {verdict}")
+        verdict = (
+            "OK" if margin <= cap + 1e-9
+            else f"position cut to {cap:,.2f} × {lev:g} = {cap * lev:,.2f} USDT"
+        )
+        lines.append(
+            f"Guardrail max_position_pct {max_pos * 100:g}% × equity = {cap:,.2f} USDT margin cap → {verdict}"
+        )
     n = int(_extract_float(cfg.get("max_concurrent_positions")) or 1)
     total_pct = _extract_float(cfg.get("max_total_margin_pct"))
     if equity and total_pct and total_pct > 0:

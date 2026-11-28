@@ -428,11 +428,21 @@ class TestExecution:
         assert payload["leverage"] == pytest.approx(3.0)
         assert payload["size"] == pytest.approx(0.6)  # 20 × 3 / 100
 
-    def test_max_position_pct_caps_and_logs(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        ok, payload, log = _execute(monkeypatch, {}, guards={"max_position_pct": 0.4})
+    def test_max_position_pct_caps_margin_and_logs(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Self-sized entries are capped on margin: 150 × 0.1 = 15 margin × 5x."""
+        ok, payload, log = _execute(monkeypatch, {}, guards={"max_position_pct": 0.1})
         assert ok is True
-        assert payload["size"] == pytest.approx(0.6)  # 150 × 0.4 / 100
+        assert payload["size"] == pytest.approx(0.75)  # 150 × 0.1 × 5 / 100
         assert any("capped" in m and "max_position_pct" in m for m in log)
+
+    def test_max_position_pct_is_not_a_notional_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Live 2026-11-28: 20 margin × 5x was cut to 20% of equity *notional*
+        (about 4 margin).  A 20 margin entry under a 20% cap on 150 equity
+        (30 margin) now goes through at full size."""
+        ok, payload, log = _execute(monkeypatch, {}, guards={"max_position_pct": 0.2})
+        assert ok is True
+        assert payload["size"] == pytest.approx(1.0)  # 20 × 5 / 100, uncut
+        assert not any("capped" in m and "max_position_pct" in m for m in log)
 
     def test_tp_only_places_tp_without_sl(self, monkeypatch: pytest.MonkeyPatch) -> None:
         ok, payload, _ = _execute(monkeypatch, {"_protection": "tp_only", "stop_loss": None})

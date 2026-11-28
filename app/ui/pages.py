@@ -5061,7 +5061,7 @@ def register_pages(app: FastAPI) -> None:
                         ui.label(
                             "Position = margin × leverage, independent of the launcher notional. The "
                             "leverage is clamped to the guardrail min/max leverage with the margin kept. "
-                            "The guardrail max_position_pct still caps the position."
+                            "The guardrail Max position % caps the margin (% of equity) for this strategy."
                         ).classes("text-[11px] text-slate-400 mb-2")
                         with ui.row().classes("w-full flex-wrap gap-4 items-start mt-1"):
                             wr_leverage_input = ui.number(

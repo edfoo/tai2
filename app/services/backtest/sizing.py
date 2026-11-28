@@ -15,6 +15,7 @@ def compute_order_size(
     guardrails: dict[str, Any] | None = None,
     instrument: dict[str, Any] | None = None,
     symbol: str | None = None,
+    leverage: float | None = None,
 ) -> tuple[float, float]:
     """Return ``(base_units, notional)`` after live sizing caps.
 
@@ -25,6 +26,10 @@ def compute_order_size(
     ``ui/pages.py::_percent_to_fraction`` and ``market_service.py``'s
     ``base_max_pct``/``symbol_cap_pct``), unlike ``atr_risk_per_trade_pct``
     below, which live stores as a percent (divided by 100).
+
+    ``leverage`` is set only for a strategy that sizes itself (margin ×
+    leverage, wick_rejection): the max_position_pct / symbol cap then limits
+    the *margin*, so the notional cap is ``equity × pct × leverage``, as live.
     """
     if requested_notional <= 0 or entry_price <= 0:
         return 0.0, 0.0
@@ -44,7 +49,8 @@ def compute_order_size(
         if candidate:
             effective_max_pct = candidate if effective_max_pct is None else min(effective_max_pct, candidate)
     if effective_max_pct and equity > 0:
-        notional = min(notional, equity * effective_max_pct)
+        margin_lev = leverage if leverage is not None and leverage > 0 else 1.0
+        notional = min(notional, equity * effective_max_pct * margin_lev)
 
     risk_pct = _positive_float(rules.get("atr_risk_per_trade_pct"))
     if risk_pct and equity > 0 and stop_price and stop_price > 0:

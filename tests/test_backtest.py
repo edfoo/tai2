@@ -1683,3 +1683,49 @@ def asyncio_run(coro):
         return loop.run_until_complete(coro)
     finally:
         loop.close()
+
+
+class TestSelfSizedMarginCap:
+    """2026-11-28: for a strategy that sets its own leverage (wick_rejection),
+    max_position_pct caps the *margin*, not the notional — live and backtest."""
+
+    def test_compute_order_size_scales_cap_by_leverage(self) -> None:
+        _, notional = compute_order_size(
+            requested_notional=250.0, entry_price=100.0, equity=100.0,
+            guardrails={"max_position_pct": 0.6}, leverage=5.0,
+        )
+        assert notional == pytest.approx(250.0)  # 50 margin ≤ 60
+        _, notional = compute_order_size(
+            requested_notional=250.0, entry_price=100.0, equity=100.0,
+            guardrails={"max_position_pct": 0.2}, leverage=5.0,
+        )
+        assert notional == pytest.approx(100.0)  # 20 margin × 5x
+
+    def test_simulator_wr_entry_not_cut_to_notional_pct(self) -> None:
+        from app.services.backtest.simulator import Simulator
+
+        sim = Simulator(initial_capital=100.0, notional_per_trade=10.0,
+                        strategy_config={"guardrails": {"max_leverage": 5.0,
+                                                        "max_position_pct": 0.2}},
+                        timeframe_seconds=60.0)
+        pos = sim.open_position(
+            symbol="A-USDT-SWAP", direction="short", entry_price=100.0, entry_ts=0,
+            tp_price=99.0, sl_price=None, strategy_name="wick_rejection",
+            notional=100.0, leverage=5.0, margin=20.0,
+        )
+        assert pos is not None
+        assert pos.size * 100.0 == pytest.approx(100.0)  # 20 margin × 5x, uncut
+
+    def test_simulator_launcher_entry_keeps_notional_cap(self) -> None:
+        from app.services.backtest.simulator import Simulator
+
+        sim = Simulator(initial_capital=100.0, notional_per_trade=100.0,
+                        strategy_config={"guardrails": {"max_leverage": 5.0,
+                                                        "max_position_pct": 0.2}},
+                        timeframe_seconds=60.0)
+        pos = sim.open_position(
+            symbol="A-USDT-SWAP", direction="long", entry_price=100.0, entry_ts=0,
+            tp_price=101.0, sl_price=99.0, strategy_name="mean_reversion",
+        )
+        assert pos is not None
+        assert pos.size * 100.0 == pytest.approx(20.0)  # 20% of equity notional

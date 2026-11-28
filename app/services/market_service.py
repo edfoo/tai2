@@ -10242,6 +10242,12 @@ class MarketService:
             and effective_max_pct
         ):
             equity_based_cap = max(0.0, account_equity * effective_max_pct)
+            if _strategy_leverage is not None:
+                # A strategy that sets its own leverage (wick_rejection) is
+                # capped on margin: max_position_pct of equity as margin,
+                # i.e. that × leverage in notional.  Matches the backtest's
+                # compute_order_size(leverage=).
+                equity_based_cap *= _strategy_leverage
             guardrail_notional_cap = equity_based_cap
 
         # ── ATR risk-per-trade cap ──────────────────────────────────────────
@@ -11022,7 +11028,7 @@ class MarketService:
             return False
 
         if max_leverage and max_leverage > 0 and available_margin_usd is not None:
-            margin_driven_cap = available_margin_usd * max_leverage
+            margin_driven_cap = available_margin_usd * (_strategy_leverage or max_leverage)
             pct_multiplier = effective_max_pct if effective_max_pct and effective_max_pct > 0 else None
             if pct_multiplier:
                 margin_driven_cap *= pct_multiplier

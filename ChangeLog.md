@@ -1,6 +1,12 @@
 # Change Log
 
 ## 2026-11-28
+- **Self-sized strategies (wick_rejection): `max_position_pct` caps the margin, not the notional.** Live 16:59:25, PARTI: WR sized 20 margin × 5x = 100 notional, and the guardrail cut it to 19.93 notional (20% of 99.6 equity), about 4 margin. Since `max_position_pct` is clamped to 100% on the CFG page, a WR entry could never exceed 1× equity notional (20 margin at 5x on a 100 account).
+  - Live (`handle_llm_decision`): with a strategy leverage, the equity cap is `equity × max_position_pct × strategy leverage`, and the margin-driven cap uses the strategy leverage instead of the guardrail max leverage. Other launcher strategies and the LLM path keep the notional cap.
+  - Backtest: `compute_order_size(leverage=)`; the simulator passes it for entries with `margin` + `leverage` (both sizing passes), so parity holds.
+  - STRATEGY page risk read-out: "max_position_pct N% × equity = X USDT margin cap".
+  - The live-only isolated bootstrap cap (`isolated_wallet_bootstrap_pct` × quote balance × strategy leverage) was already a margin cap; unchanged.
+  - Tests: `TestSelfSizedMarginCap` (3) in `tests/test_backtest.py`, `test_max_position_pct_caps_margin_and_logs` / `test_max_position_pct_is_not_a_notional_cap` in `tests/test_wick_rejection_execution.py`, `test_position_cap_cuts_margin` and an updated `test_clamp_and_position_cap` in `tests/test_wick_rejection_ui.py`; six fail on the old code.
 - **wick_rejection live: evaluate the 1H candle, not the 15m base candle.** At 10:59:22 (data in 2.3s, 38s before the close) all 10 coins gave no signal with no veto logged. `_requested_analysis_timeframes` read each enabled strategy's raw saved config; the STRATEGY page saves WR without `analysis_timeframe`, so no `timeframes["1H"]` block was built, `resolve_analysis_block` fell back to the base 15m block, and the strategy measured the 15m candle opened at H:45 as the hour's candle — failing the (silent) entry window every hour. Live WR could never have fired; the backtest merges defaults and was unaffected.
   - `_requested_analysis_timeframes` merges each strategy's defaults (`merged_config`), as the strategies do.
   - WR vetoes with a logged reason when the forming candle is not an `analysis_timeframe` candle in progress at `as_of` (UTC-aligned for bars up to 4H), instead of failing the window silently.

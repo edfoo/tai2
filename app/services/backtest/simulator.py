@@ -537,6 +537,12 @@ class Simulator:
         else:
             requested_notional = min(base_notional, free_margin * max_leverage)
 
+        # A strategy that sizes itself (margin × leverage) is capped on
+        # margin by max_position_pct, as live (handle_llm_decision).
+        strategy_sized = (
+            margin is not None and margin > 0 and notional is not None
+            and leverage is not None and leverage > 0
+        )
         size, _actual_notional = compute_order_size(
             requested_notional=requested_notional,
             entry_price=entry_price,
@@ -545,6 +551,7 @@ class Simulator:
             guardrails=guardrails,
             instrument=instrument,
             symbol=symbol,
+            leverage=max_leverage if strategy_sized else None,
         )
         if size <= 0:
             return None
@@ -578,6 +585,7 @@ class Simulator:
                 guardrails=guardrails,
                 instrument=instrument,
                 symbol=symbol,
+                leverage=effective_leverage if strategy_sized else None,
             )
             if size <= 0:
                 return None
