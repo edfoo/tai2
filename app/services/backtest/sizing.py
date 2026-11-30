@@ -75,7 +75,7 @@ def compute_order_size(
     if max_contracts:
         contracts = min(contracts, max_contracts)
     if lot_size > 0:
-        contracts = math.floor(contracts / lot_size) * lot_size
+        contracts = quantize_contracts(contracts, lot_size)
     min_size = _positive_float(spec.get("min_size")) or 0.0
     if min_size > 0 and contracts + 1e-12 < min_size:
         return 0.0, 0.0
@@ -84,10 +84,26 @@ def compute_order_size(
 
 
 def quantize_contracts(size: float, lot_size: float) -> float:
-    """Floor an OKX contract quantity to its valid lot increment."""
+    """Floor an OKX contract quantity to its valid lot increment.
+
+    ``size / lot_size`` is not exact in binary floating point: 7.1 / 0.1 is
+    70.99999999999999, which a bare floor turns into 70 lots (7.0).  Live
+    2026-11-30 (GIGADEV, lot 0.1) the TP/SL algo for a 7.1-contract position
+    was sized 7, leaving 0.1 contract unprotected.  A relative tolerance far
+    below one lot absorbs that error, and the result is rounded to the lot's
+    decimals so 71 × 0.1 gives 7.1, not 7.1000000000000005.
+    """
     if size <= 0 or lot_size <= 0:
         return max(0.0, size)
-    return math.floor(size / lot_size) * lot_size
+    steps = size / lot_size
+    lots = math.floor(steps + 1e-9 * max(1.0, abs(steps)))
+    return round(lots * lot_size, _step_decimals(lot_size))
+
+
+def _step_decimals(step: float) -> int:
+    """Decimal places of an exchange step such as 0.1, 0.001 or 1."""
+    text = f"{step:.12f}".rstrip("0")
+    return len(text.split(".")[1]) if "." in text else 0
 
 
 def _positive_float(value: Any) -> float | None:

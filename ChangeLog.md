@@ -1,5 +1,10 @@
 # Change Log
 
+## 2026-11-30
+- **Lot-size rounding: no lost lot from floating-point error.** Live 06:59 GIGADEV (lot 0.1): the position was 7.1 contracts but the standalone TP/SL algo was sized 7, because `quantize_contracts` computed `floor(7.1 / 0.1)` = `floor(70.99999999999999)` = 70 lots. When the TP or stop fires, 0.1 contract stays open without protection (and WR's `max_hold_minutes` is 0, so nothing closes it).
+  - `backtest/sizing.quantize_contracts` (used by live `_quantize_order_size` for entry, TP/SL algo and close sizes) floors with a relative tolerance of 1e-9 lots and rounds the result to the lot's decimals. `compute_order_size` now calls it instead of its own inline floor.
+  - Tests: `TestQuantizeContracts` (10) in `tests/test_backtest.py`; seven fail on the old code.
+
 ## 2026-11-28
 - **Self-sized strategies (wick_rejection): `max_position_pct` caps the margin, not the notional.** Live 16:59:25, PARTI: WR sized 20 margin × 5x = 100 notional, and the guardrail cut it to 19.93 notional (20% of 99.6 equity), about 4 margin. Since `max_position_pct` is clamped to 100% on the CFG page, a WR entry could never exceed 1× equity notional (20 margin at 5x on a 100 account).
   - Live (`handle_llm_decision`): with a strategy leverage, the equity cap is `equity × max_position_pct × strategy leverage`, and the margin-driven cap uses the strategy leverage instead of the guardrail max leverage. Other launcher strategies and the LLM path keep the notional cap.

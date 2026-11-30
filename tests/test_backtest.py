@@ -1729,3 +1729,39 @@ class TestSelfSizedMarginCap:
         )
         assert pos is not None
         assert pos.size * 100.0 == pytest.approx(20.0)  # 20% of equity notional
+
+
+class TestQuantizeContracts:
+    """2026-11-30, GIGADEV (lot 0.1): 7.1 / 0.1 = 70.99999999999999 floored to
+    70 lots, so the TP/SL algo covered 7 of 7.1 contracts."""
+
+    @pytest.mark.parametrize("size,lot,want", [
+        (7.1, 0.1, 7.1),
+        (2.3, 0.1, 2.3),
+        (0.3, 0.1, 0.3),
+        (4.35, 0.01, 4.35),
+        (0.07, 0.01, 0.07),
+        (7.19, 0.1, 7.1),        # genuine remainder still floors
+        (0.0999999, 0.1, 0.0),   # genuinely below one lot
+        (123.0, 1.0, 123.0),
+    ])
+    def test_floors_to_lot_without_float_error(self, size: float, lot: float, want: float) -> None:
+        from app.services.backtest.sizing import quantize_contracts
+
+        assert quantize_contracts(size, lot) == want
+
+    def test_compute_order_size_keeps_whole_lots(self) -> None:
+        # 7.1 contracts at ct_val 1, lot 0.1 → 7.1, not 7.0.
+        base, notional = compute_order_size(
+            requested_notional=7.1 * 35.0, entry_price=35.0, equity=1000.0,
+            instrument={"ct_val": 1.0, "lot_size": 0.1, "min_size": 0.1},
+        )
+        assert base == pytest.approx(7.1)
+
+    def test_live_order_size_quantize(self) -> None:
+        from app.services.market_service import MarketService
+
+        svc = MarketService.__new__(MarketService)
+        svc._instrument_specs = {"GIGADEV-USDT-SWAP": {"lot_size": 0.1, "min_size": 0.1}}
+        assert svc._quantize_order_size("GIGADEV-USDT-SWAP", 7.1) == 7.1
+        assert MarketService._format_size(svc._quantize_order_size("GIGADEV-USDT-SWAP", 7.1)) == "7.1"
