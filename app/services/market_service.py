@@ -13692,12 +13692,29 @@ class MarketService:
                 f"{strategy_line}\n"
                 f"Time: {ts}"
             )
-        self._emit_debug(f"[alert] sending {'close' if is_close else 'open'} notification for {symbol}")
-        try:
-            await send_alert(text)
-            self._emit_debug(f"[alert] notification sent OK for {symbol}")
-        except Exception as exc:
-            self._emit_debug(f"[alert] send_alert raised exception: {exc}")
+        kind = "close" if is_close else "open"
+        self._emit_debug(f"[alert] sending {kind} notification for {symbol}")
+
+        async def _deliver() -> None:
+            try:
+                delivered = await send_alert(text)
+            except Exception as exc:  # send_alert never raises; belt and braces
+                delivered = False
+                self._emit_debug(f"[alert] send_alert raised exception: {exc!r}")
+            if delivered:
+                self._emit_debug(f"[alert] {kind} notification sent OK for {symbol}")
+            else:
+                logger.warning("[alert] %s notification for %s was NOT delivered", kind, symbol)
+                self._emit_debug(f"[alert] {kind} notification for {symbol} was NOT delivered")
+
+        # Delivery (with retries) runs in the background: the caller is on the
+        # order path, often under the trigger's execute_lock, and must not wait.
+        tasks = getattr(self, "_alert_tasks", None)
+        if tasks is None:
+            tasks = self._alert_tasks = set()
+        task = asyncio.create_task(_deliver(), name=f"trade-alert-{symbol}")
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
     async def _reconcile_fills(self) -> None:
         """Poll OKX fills-history and back-fill realized PnL on locally recorded entry trades.

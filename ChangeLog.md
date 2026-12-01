@@ -1,5 +1,12 @@
 # Change Log
 
+## 2026-12-01
+- **Telegram alerts: retry, report the real result, send in the background.** Live 06:59:30, RIVER open: the one Telegram request failed after ~0.4s with an httpx error whose message is empty (logged as "Telegram error — "), nothing retried, and `_maybe_send_trade_alert` still logged "notification sent OK" because `send_alert` swallowed the error and returned nothing.
+  - `alert_service.send_alert` returns True/False and retries up to 3 attempts (waits 1s, 3s; Telegram's `retry_after` on 429) on connection errors, 429 and 5xx; other 4xx (bad token/chat) fail at once. Failures are logged as `ExcType: message`, never blank.
+  - `_maybe_send_trade_alert` delivers in a background task (references kept in `_alert_tasks`), so retries never delay the order path or the trigger's `execute_lock`, and logs "sent OK" or a WARNING "NOT delivered" from the real result.
+  - CFG page "Send test notification" reports failure instead of always "sent".
+  - Tests: `tests/test_alert_service.py` (10).
+
 ## 2026-11-30
 - **Lot-size rounding: no lost lot from floating-point error.** Live 06:59 GIGADEV (lot 0.1): the position was 7.1 contracts but the standalone TP/SL algo was sized 7, because `quantize_contracts` computed `floor(7.1 / 0.1)` = `floor(70.99999999999999)` = 70 lots. When the TP or stop fires, 0.1 contract stays open without protection (and WR's `max_hold_minutes` is 0, so nothing closes it).
   - `backtest/sizing.quantize_contracts` (used by live `_quantize_order_size` for entry, TP/SL algo and close sizes) floors with a relative tolerance of 1e-9 lots and rounds the result to the lot's decimals. `compute_order_size` now calls it instead of its own inline floor.

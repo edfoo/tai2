@@ -7854,14 +7854,17 @@ def register_pages(app: FastAPI) -> None:
                 )
                 async def _send_test_notification() -> None:
                     from app.services.alert_service import send_alert
-                    try:
-                        await send_alert(
-                            "\U0001f9ea <b>Test Notification</b>\n"
-                            "Test message from tai2."
-                        )
+                    delivered = await send_alert(
+                        "\U0001f9ea <b>Test Notification</b>\n"
+                        "Test message from tai2."
+                    )
+                    if delivered:
                         ui.notify("Test notification sent", color="positive")
-                    except Exception as exc:
-                        ui.notify(f"Failed to send test notification: {exc}", color="negative")
+                    else:
+                        ui.notify(
+                            "Test notification NOT delivered — check Telegram config and the DEBUG log",
+                            color="negative",
+                        )
                 ui.button("Send test notification", icon="notifications", color="secondary").on(
                     "click", _send_test_notification
                 )
