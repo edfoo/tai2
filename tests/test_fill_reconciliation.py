@@ -10,6 +10,12 @@ Covers three fixes:
    per-run summary) instead of re-logging the same fills on every poll.
 3. The entry-fee back-fill pass must skip manual fills and be idempotent (a row
    whose fee is already stored is no longer a candidate).
+4. (2026-12-01) A close order is matched as a whole (all its fills), only to an
+   entry opened before it, never twice; TP/SL-triggered closes (OKX ``O<digits>``
+   client id) are reconciled instead of skipped as manual.
+
+Every DB helper is stubbed (``_no_real_db``): without that these tests query and
+write the live Postgres configured in ``.env``.
 """
 
 from __future__ import annotations
@@ -43,6 +49,26 @@ class FakeTradeApi:
         self.calls.append(kwargs)
         # Single page: fewer than 100 rows stops the backward paging loop.
         return {"code": "0", "data": list(self._fills)}
+
+
+@pytest.fixture(autouse=True)
+def _no_real_db(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Default stubs for every DB helper the reconciler calls; tests override."""
+
+    async def _none(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return []
+
+    async def _no_used(fill_ids: list[str]) -> set[str]:
+        return set()
+
+    async def _refuse(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("unexpected DB write")
+
+    monkeypatch.setattr(market_service_module, "fetch_unreconciled_trades", _none)
+    monkeypatch.setattr(market_service_module, "fetch_unreconciled_by_order_id", _none)
+    monkeypatch.setattr(market_service_module, "fetch_used_fill_ids", _no_used)
+    monkeypatch.setattr(market_service_module, "update_trade_pnl", _refuse)
+    monkeypatch.setattr(market_service_module, "update_entry_fee", _refuse)
 
 
 def _make_service(fills: list[dict[str, Any]]) -> tuple[MarketService, list[str]]:
@@ -97,7 +123,7 @@ def test_prefix_list_matches_sanitized_forms() -> None:
 # ── 2. Skip-path dedup + summary ──────────────────────────────────────────────
 
 
-def _manual_fill(fill_id: str, clordid: str = "O4046302221330348032") -> dict[str, Any]:
+def _manual_fill(fill_id: str, clordid: str = "my-manual-order") -> dict[str, Any]:
     return {
         "instId": "HUMA-USDT-SWAP",
         "side": "sell",
@@ -247,3 +273,108 @@ def test_entry_fee_pass_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     assert all(c["fee_unset_only"] for c in lookups), (
         "entry-fee lookups must require fee IS NULL for idempotency"
     )
+
+
+# ── 4. Close orders as a whole, once, after their entry ───────────────────────
+
+from datetime import datetime, timezone  # noqa: E402
+
+ENTRY_TS = datetime(2026, 12, 1, 15, 59, 31, tzinfo=timezone.utc)
+ENTRY_MS = int(ENTRY_TS.timestamp() * 1000)
+
+
+def _close_fill(fill_id: str, pnl: str, fee: str, *, ord_id: str = "4149201086685949953",
+                clordid: str = "O4149201086596839424", ts_ms: int = ENTRY_MS + 3 * 3600_000,
+                inst: str = "NBIS-USDT-SWAP") -> dict[str, Any]:
+    return {"instId": inst, "side": "buy", "fillId": fill_id, "tradeId": fill_id,
+            "ordId": ord_id, "clOrdId": clordid, "pnl": pnl, "fee": fee, "ts": str(ts_ms)}
+
+
+def _reconcile(monkeypatch: pytest.MonkeyPatch, fills: list[dict[str, Any]],
+               rows: list[dict[str, Any]], used: set[str] = frozenset()) -> list[dict[str, Any]]:
+    """Run one reconcile pass against in-memory rows; returns the PnL updates."""
+    updates: list[dict[str, Any]] = []
+
+    async def fake_unreconciled(**kwargs: Any) -> list[dict[str, Any]]:
+        if kwargs.get("same_side"):
+            return []
+        done = {u["trade_id"] for u in updates}
+        return [r for r in rows if r["symbol"] == kwargs["symbol"] and r["id"] not in done]
+
+    async def fake_used(fill_ids: list[str]) -> set[str]:
+        return set(used) & set(fill_ids)
+
+    async def fake_update(**kwargs: Any) -> None:
+        updates.append(kwargs)
+
+    monkeypatch.setattr(market_service_module, "fetch_unreconciled_trades", fake_unreconciled)
+    monkeypatch.setattr(market_service_module, "fetch_used_fill_ids", fake_used)
+    monkeypatch.setattr(market_service_module, "update_trade_pnl", fake_update)
+    service, _ = _make_service(fills)
+    asyncio.run(service._reconcile_fills())
+    return updates
+
+
+NBIS_ROW = {"id": "nbis-today", "symbol": "NBIS-USDT-SWAP", "timestamp": ENTRY_TS}
+NBIS_TP = [  # the live 2026-12-01 TP close: one algo-triggered order, five fills
+    _close_fill("14027269", "0.0840991452991453", "-0.0020872"),
+    _close_fill("14027268", "0.0210247863247863", "-0.0005218"),
+    _close_fill("14027267", "2.6491230769230772", "-0.0657468"),
+    _close_fill("14027266", "0.2312726495726496", "-0.0057398"),
+    _close_fill("14027265", "1.9342803418803421", "-0.0480056"),
+]
+
+
+def test_algo_triggered_close_id_is_not_manual() -> None:
+    assert not MarketService._is_manual_close_client_order_id("O4149201086596839424")
+    assert not MarketService._is_manual_close_client_order_id("")
+    assert not MarketService._is_manual_close_client_order_id("tmt1796146826991c6da20")
+    assert MarketService._is_manual_close_client_order_id("my-manual-order")
+    assert MarketService._is_manual_close_client_order_id("O41x")
+
+
+def test_close_order_settles_its_entry_with_all_fills(monkeypatch: pytest.MonkeyPatch) -> None:
+    updates = _reconcile(monkeypatch, NBIS_TP, [NBIS_ROW])
+    assert len(updates) == 1
+    u = updates[0]
+    assert u["trade_id"] == "nbis-today"
+    assert u["pnl"] == pytest.approx(4.9198)
+    assert u["fee"] == pytest.approx(0.1221012)
+    assert u["okx_fill_id"] == "14027265"
+
+
+def test_used_close_never_settles_a_second_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Live 2026-12-01: yesterday's NBIS close (already on yesterday's row) was
+    put on today's NBIS entry."""
+    old_close = _close_fill("13895825", "-1.0208", "-0.0858264", ord_id="4145816710874968065",
+                            clordid="tmt1796057365860150f45", ts_ms=ENTRY_MS - 21 * 3600_000)
+    assert _reconcile(monkeypatch, [old_close], [NBIS_ROW], used={"13895825"}) == []
+
+
+def test_close_before_the_entry_does_not_settle_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Leftover fills of an earlier close must not settle a later entry."""
+    old_close = _close_fill("13895826", "-0.5", "-0.01", ord_id="4145816710874968065",
+                            clordid="tmt1796057365860150f45", ts_ms=ENTRY_MS - 21 * 3600_000)
+    assert _reconcile(monkeypatch, [old_close], [NBIS_ROW]) == []
+
+
+def test_partly_used_close_order_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rows reconciled before grouping hold one fill id of a multi-fill close
+    (CRWV 2026-12-01); the rest of that order must not settle another entry."""
+    assert _reconcile(monkeypatch, NBIS_TP, [NBIS_ROW], used={"14027267"}) == []
+
+
+def test_closes_pair_with_entries_oldest_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    first = {"id": "first", "symbol": "NBIS-USDT-SWAP", "timestamp": ENTRY_TS}
+    second = {"id": "second", "symbol": "NBIS-USDT-SWAP",
+              "timestamp": datetime(2026, 12, 1, 19, 59, 31, tzinfo=timezone.utc)}
+    early = _close_fill("1", "1.0", "-0.01", ord_id="A", ts_ms=ENTRY_MS + 3600_000)
+    late = _close_fill("2", "2.0", "-0.01", ord_id="B", ts_ms=ENTRY_MS + 5 * 3600_000)
+    # fills-history lists newest first
+    updates = _reconcile(monkeypatch, [late, early], [first, second])
+    assert [(u["trade_id"], u["pnl"]) for u in updates] == [("first", 1.0), ("second", 2.0)]
+
+
+def test_manual_close_is_still_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    manual = _close_fill("9", "1.0", "-0.01", clordid="my-manual-order")
+    assert _reconcile(monkeypatch, [manual], [NBIS_ROW]) == []

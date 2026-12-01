@@ -126,3 +126,30 @@ class TestRehydration:
         assert MarketService._row_epoch("2026-11-20T12:00:00Z") == dt.timestamp()
         assert MarketService._row_epoch(dt.timestamp() * 1000) == dt.timestamp()
         assert MarketService._row_epoch(None) is None
+
+
+class TestStartupOrder:
+    """Live 2026-12-01 (CRWV): ``main.py`` applied the saved launcher config
+    only after ``market_service.start()``, which re-hydrates open positions, so
+    a reload re-seeded a wick_rejection position with the default 60-min time
+    stop instead of the saved 0 (none) and closed it.  The config setters must
+    run before ``start()``."""
+
+    def test_config_is_applied_before_start(self) -> None:
+        import ast
+        from pathlib import Path
+
+        import app.main as main_module
+
+        tree = ast.parse(Path(main_module.__file__).read_text())
+        lines: dict[str, list[int]] = {}
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "market_service"):
+                lines.setdefault(node.func.attr, []).append(node.lineno)
+        start = lines["start"]
+        assert len(start) == 1
+        for setter in ("set_launcher_config", "set_strategy_config", "set_guardrails"):
+            assert lines.get(setter), f"{setter} not called in main.py"
+            assert max(lines[setter]) < start[0], f"{setter} runs after market_service.start()"

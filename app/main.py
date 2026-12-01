@@ -470,14 +470,12 @@ def _create_lifespan(enable_background_services: bool):
                 )
                 market_service.set_llm_service(app.state.llm_service)
                 app.state.market_service = market_service
-                await market_service.start()
-                # Apply any DB-persisted poll interval (may differ from the .env default)
-                stored_pi = app.state.runtime_config.get("poll_interval")
-                if stored_pi and stored_pi != market_service._poll_interval:
-                    market_service.set_poll_interval(int(stored_pi))
-                # Apply persisted candle fetch limit
-                stored_fetch_limit = app.state.runtime_config.get("ohlcv_fetch_limit", 200)
-                market_service.set_ohlcv_fetch_limit(int(stored_fetch_limit))
+                # Apply the persisted config BEFORE start(): start() re-hydrates
+                # open positions, and a wick_rejection position takes its exits
+                # (time stop, software stop) from the launcher config.  Applied
+                # after start(), a restart re-seeded it with the default 60-min
+                # time stop instead of the saved one (CRWV 2026-12-01, closed by
+                # the reload).
                 # Apply any persisted strategy config (e.g. skimming)
                 stored_strategy = app.state.runtime_config.get("strategy") or {}
                 if stored_strategy:
@@ -494,6 +492,14 @@ def _create_lifespan(enable_background_services: bool):
                 market_service.set_footprint_config(
                     app.state.runtime_config.get("guardrails", {}).get("footprint") or {}
                 )
+                # Apply persisted candle fetch limit
+                stored_fetch_limit = app.state.runtime_config.get("ohlcv_fetch_limit", 200)
+                market_service.set_ohlcv_fetch_limit(int(stored_fetch_limit))
+                await market_service.start()
+                # Apply any DB-persisted poll interval (may differ from the .env default)
+                stored_pi = app.state.runtime_config.get("poll_interval")
+                if stored_pi and stored_pi != market_service._poll_interval:
+                    market_service.set_poll_interval(int(stored_pi))
                 scheduler = PromptScheduler(
                     app,
                     default_interval=app.state.runtime_config.get("auto_prompt_interval", 300),

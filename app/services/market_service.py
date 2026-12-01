@@ -7,6 +7,7 @@ import functools
 import json
 import logging
 import math
+import re
 import secrets
 import time
 from collections import deque
@@ -25,6 +26,7 @@ from app.core.config import get_settings
 from app.db.postgres import (
     fetch_unreconciled_trades,
     fetch_unreconciled_by_order_id,
+    fetch_used_fill_ids,
     insert_equity_point,
     insert_executed_trade,
     update_entry_fee,
@@ -162,6 +164,9 @@ ORDER_INSUFFICIENT_MARGIN_CODES = {"51008"}
 # are the sanitized forms below (e.g. "tm-p" -> "tmp", "cmtr-c" -> "cmtrc").
 # The fill reconciler matches fills against these to tell bot-owned fills apart
 # from manually-placed ones.
+# OKX gives the order a TP/SL (or other) algo triggers the client id "O" + digits.
+_ALGO_TRIGGERED_CLORDID_RE = re.compile(r"O\d+")
+
 BOT_CLIENT_ORDER_PREFIXES: tuple[str, ...] = (
     "tai2",
     "gov",
@@ -258,6 +263,9 @@ class MarketService:
     # used to read as "no candles" (wake profile "avg 1m range unknown").
     WR_CANDLE_RETRIES = 2
     WR_CANDLE_RETRY_DELAY_SECONDS = 0.4
+    # Fill reconciler: an entry row may be written this long after a close
+    # fill and still be settled by it (the row lands just after its order).
+    RECONCILE_ENTRY_TS_TOLERANCE_SECONDS = 5.0
     # Pool size for the long/short-ratio TradingDataAPI clients. The L/S ratio
     # endpoint is fetched once per symbol per refresh (concurrently across
     # symbols), so a smaller pool than candles suffices; 4 keeps latency low
@@ -12630,6 +12638,19 @@ class MarketService:
             return False
         return cl_order_id.lower().startswith(BOT_CLIENT_ORDER_PREFIXES)
 
+    @classmethod
+    def _is_manual_close_client_order_id(cls, cl_order_id: str) -> bool:
+        """True only for a closing fill that surely came from a manual order.
+
+        Empty ids and OKX's ``O<digits>`` ids (orders triggered by a TP/SL
+        algo, which is how the bot's attached TP/SL closes) are ambiguous and
+        left to the symbol+side+time match.
+        """
+        cid = (cl_order_id or "").strip()
+        if not cid or cls._is_bot_client_order_id(cid):
+            return False
+        return not _ALGO_TRIGGERED_CLORDID_RE.fullmatch(cid)
+
     def _normalize_order_response(self, response: Any) -> dict[str, Any] | None:
         """Return the first OKX data entry if the envelope and sub-codes signal success."""
         if not isinstance(response, dict):
@@ -13830,6 +13851,15 @@ class MarketService:
 
         reconciled = 0
         manual_skipped = 0
+        # ── Group closing fills by order ─────────────────────────────────
+        # One close order usually fills in several pieces (NBIS TP 2026-12-01:
+        # five fills).  Each fill used to be matched on its own, so the entry
+        # row got one piece's PnL and the rest were left over — and a leftover
+        # (or an already-used close) then settled the NEXT entry of that
+        # symbol, even one opened hours after the close (NBIS 2026-12-01 got
+        # the previous day's −1.02).  Now a close order is matched as a whole,
+        # only to an entry opened before it, and never twice.
+        groups: dict[str, dict[str, Any]] = {}
         for fill in fills:
             raw_pnl = fill.get("pnl") or fill.get("fillPnl") or "0"
             try:
@@ -13843,32 +13873,21 @@ class MarketService:
             inst_id = str(fill.get("instId") or "").upper()
             fill_side = str(fill.get("side") or "").lower()  # "buy" or "sell"
             fill_id = str(fill.get("fillId") or fill.get("tradeId") or "")
-            raw_fee = fill.get("fee") or fill.get("fillFee") or None
-            try:
-                fee_value: float | None = float(raw_fee) if raw_fee is not None else None
-                # OKX fees are negative (cost); store as positive absolute value.
-                if fee_value is not None:
-                    fee_value = abs(fee_value)
-            except (TypeError, ValueError):
-                fee_value = None
-
             if not inst_id or not fill_side:
                 continue
 
             # ── Bot-fill identity guard ──────────────────────────────────
             # The closing fill carries the client order id of the order that
             # caused it.  Every bot order uses a known prefix (see
-            # `_generate_client_order_id` / ``BOT_CLIENT_ORDER_PREFIXES``),
-            # whereas a manually-placed order does not.  If the fill's clOrdId
-            # is present AND non-empty AND does not match a known bot prefix,
-            # it is a manual fill and must NOT be attributed to a bot entry —
-            # pairing it would both pollute a bot row with manual PnL and
-            # orphan the bot's real close fill (losing its PnL).  We only skip
-            # when we are *sure* it is manual (clOrdId present and unknown); a
-            # missing/empty clOrdId is treated as ambiguous and left to the
-            # existing symbol+side match.
+            # `_generate_client_order_id` / ``BOT_CLIENT_ORDER_PREFIXES``).  A
+            # close triggered by a TP/SL algo carries OKX's own id instead
+            # (``O<digits>``) — that is how the bot's attached TP/SL closes, so
+            # it is ambiguous, not manual, like an empty clOrdId: both fall
+            # through to the symbol+side+time match.  Only a present, unknown,
+            # non-algo clOrdId is surely manual and must NOT be attributed to a
+            # bot entry.
             fill_clordid = str(fill.get("clOrdId") or "").strip()
-            if fill_clordid and not self._is_bot_client_order_id(fill_clordid):
+            if self._is_manual_close_client_order_id(fill_clordid):
                 manual_skipped += 1
                 # Log each distinct manual fill only once.  The reconciler
                 # re-fetches the same trailing window every run, so without
@@ -13889,36 +13908,86 @@ class MarketService:
                     )
                 continue
 
+            raw_fee = fill.get("fee") or fill.get("fillFee") or None
+            try:
+                # OKX fees are negative (cost); store as positive absolute value.
+                fee_value: float | None = abs(float(raw_fee)) if raw_fee is not None else None
+            except (TypeError, ValueError):
+                fee_value = None
+            fill_ts = self._extract_float(fill.get("ts") or fill.get("fillTime"))
+            ord_id = str(fill.get("ordId") or "").strip()
+            key = f"{inst_id}|{ord_id}" if ord_id else f"{inst_id}|fill:{fill_id}"
+            group = groups.setdefault(
+                key,
+                {"inst_id": inst_id, "side": fill_side, "pnl": 0.0, "fee": None,
+                 "fill_ids": [], "ts": None},
+            )
+            group["pnl"] += pnl_value
+            if fee_value is not None:
+                group["fee"] = (group["fee"] or 0.0) + fee_value
+            if fill_id:
+                group["fill_ids"].append(fill_id)
+            if fill_ts:
+                ts_s = fill_ts / 1000.0
+                group["ts"] = ts_s if group["ts"] is None else min(group["ts"], ts_s)
+
+        try:
+            used_fill_ids = await fetch_used_fill_ids(
+                [fid for g in groups.values() for fid in g["fill_ids"]]
+            )
+        except Exception as exc:  # pragma: no cover - best-effort
+            # Without this guard a close could settle a second entry; skip the
+            # PnL pass this run rather than risk it.
+            logger.debug("used fill-id lookup failed: %s", exc)
+            groups = {}
+            used_fill_ids = set()
+
+        # Oldest close first, so FIFO pairs it with the oldest open entry.
+        for group in sorted(groups.values(), key=lambda g: g["ts"] or 0.0):
+            inst_id = group["inst_id"]
+            if used_fill_ids.intersection(group["fill_ids"]):
+                # This close already settled an entry.
+                continue
             try:
                 candidates = await fetch_unreconciled_trades(
                     symbol=inst_id,
-                    side=fill_side,  # helper queries the *opposite* side (open direction)
+                    side=group["side"],  # helper queries the *opposite* side (open direction)
                     lookback_hours=48.0,
                 )
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.debug("unreconciled trade lookup failed for %s: %s", inst_id, exc)
                 continue
 
+            # A close can only settle an entry opened before it.  The entry row
+            # is written a moment after its order fills, hence the tolerance.
+            close_ts = group["ts"]
+            if close_ts is not None:
+                candidates = [
+                    c for c in candidates
+                    if (self._row_epoch(c.get("timestamp")) or 0.0)
+                    <= close_ts + self.RECONCILE_ENTRY_TS_TOLERANCE_SECONDS
+                ]
             if not candidates:
                 continue
 
             # FIFO liquidation matching: OKX closes the OLDEST open position
             # first, so the earliest unreconciled entry is the correct pairing
-            # (the SQL now orders by timestamp ASC).  The previous LIFO match
-            # (most recent) mis-attributed a close to a newer entry when several
-            # entries for one symbol were open within the lookback window.
+            # (the SQL orders by timestamp ASC).
             target = candidates[0]
+            # Lowest fill id of the close order marks the row as reconciled.
+            marker = min(group["fill_ids"], key=lambda f: (len(f), f)) if group["fill_ids"] else None
             try:
                 await update_trade_pnl(
                     trade_id=target["id"],
-                    pnl=pnl_value,
-                    fee=fee_value,
-                    okx_fill_id=fill_id or None,
+                    pnl=group["pnl"],
+                    fee=group["fee"],
+                    okx_fill_id=marker,
                 )
                 reconciled += 1
+                used_fill_ids.update(group["fill_ids"])
                 self._emit_debug(
-                    f"Reconciled PnL for {inst_id}: {pnl_value:+.4f} USDT "
-                    f"(fill {fill_id}, trade {target['id']})"
+                    f"Reconciled PnL for {inst_id}: {group['pnl']:+.4f} USDT "
+                    f"({len(group['fill_ids'])} fill(s), first {marker}, trade {target['id']})"
                 )
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.warning("Failed to update trade PnL for %s: %s", inst_id, exc)

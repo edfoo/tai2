@@ -69,10 +69,20 @@ INSERT_SQL = (
     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"
 )
 
+# The close fee is ADDED to the entry fee already stored on the row (``fee`` is
+# the trade's total fees; FETCH_TOTAL_FEES_SQL sums it).  It used to replace it,
+# dropping the entry leg's fee.
 UPDATE_TRADE_PNL_SQL = (
-    "UPDATE executed_trades SET pnl = $1, fee = COALESCE($2, fee), okx_fill_id = $3, "
+    "UPDATE executed_trades SET pnl = $1, "
+    "fee = CASE WHEN $2::numeric IS NULL THEN fee "
+    "ELSE COALESCE(fee, 0) + $2::numeric END, okx_fill_id = $3, "
     "fee_paid_at = COALESCE(fee_paid_at, NOW()) "
     "WHERE id = $4"
+)
+
+# Which of the given OKX fill ids are already stored as a row's closing fill.
+FETCH_USED_FILL_IDS_SQL = (
+    "SELECT okx_fill_id FROM executed_trades WHERE okx_fill_id = ANY($1::text[])"
 )
 
 # Back-fill entry-leg fee only (pnl stays NULL until the position closes).
@@ -395,6 +405,20 @@ async def fetch_unreconciled_trades(
         float(lookback_hours),
     )
     return [dict(row) for row in records]
+
+
+async def fetch_used_fill_ids(fill_ids: list[str]) -> set[str]:
+    """Return the subset of *fill_ids* already recorded as some row's ``okx_fill_id``.
+
+    The fill reconciler re-reads the same window of fills every run; a closing
+    fill that already settled one entry must never settle another.
+    """
+    ids = [str(f) for f in fill_ids if f]
+    if not ids:
+        return set()
+    pool = await get_postgres_pool()
+    records = await pool.fetch(FETCH_USED_FILL_IDS_SQL, ids)
+    return {str(row["okx_fill_id"]) for row in records}
 
 
 async def fetch_unreconciled_by_order_id(
