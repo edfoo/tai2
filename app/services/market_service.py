@@ -12135,6 +12135,14 @@ class MarketService:
                     order_id=str(order_id),
                     take_profit_price=attachments_take_profit,
                     stop_loss_price=attachments_stop_loss,
+                    attach_client_id=next(
+                        (
+                            a.get("attachAlgoClOrdId")
+                            for a in (attach_algo_orders or [])
+                            if isinstance(a, dict) and a.get("attachAlgoClOrdId")
+                        ),
+                        None,
+                    ),
                 )
                 if not protection_ready:
                     self._emit_debug(
@@ -14223,12 +14231,12 @@ class MarketService:
         if not (algo_client_id or order_id):
             return None
 
-        def _call(state: str) -> Any:
+        def _call(state: str, ord_type: str) -> Any:
             sub_account = self._sub_account if self._sub_account_use_master else None
             return self._trade_api.list_algo_orders(
                 state=state,
                 instId=symbol,
-                ordType="conditional",
+                ordType=ord_type,
                 algoClOrdId=algo_client_id,
                 ordId=order_id,
                 subAcct=sub_account,
@@ -14252,20 +14260,31 @@ class MarketService:
                     order_match = str(entry.get("ordId") or entry.get("orderId") or "") == order_id
                 if client_match or order_match:
                     return entry
-            return entries[0] if entries else None
+            # No fallback to another entry: the symbol's list can hold an
+            # earlier trade's algo (live 2026-12-01 NBIS "confirmed" the
+            # previous day's TP/SL), which would pass an unprotected position
+            # as protected.
+            return None
 
+        # A TP and SL attached together become an "oco" algo; a TP-only or
+        # SL-only one (and the standalone fallback) is "conditional".  Only
+        # "conditional" used to be searched, so attached TP+SL was never
+        # found and the standalone fallback was placed on top of it.
         for state in ("live", "history"):
-            try:
-                response = await self._guarded_to_thread(self._trade_api_sem, _call, state)
-            except Exception as exc:  # pragma: no cover - network dependency
-                self._emit_debug(
-                    f"Failed to query {state} TP/SL algos for {symbol}: {exc}"
-                )
-                continue
-            match = _select_entry(response)
-            if match:
-                match["_source_state"] = state
-                return match
+            for ord_type in ("conditional", "oco"):
+                try:
+                    response = await self._guarded_to_thread(
+                        self._trade_api_sem, _call, state, ord_type
+                    )
+                except Exception as exc:  # pragma: no cover - network dependency
+                    self._emit_debug(
+                        f"Failed to query {state} {ord_type} TP/SL algos for {symbol}: {exc}"
+                    )
+                    continue
+                match = _select_entry(response)
+                if match:
+                    match["_source_state"] = state
+                    return match
         return None
 
     def _build_attach_algo_orders(
@@ -14315,7 +14334,14 @@ class MarketService:
                     "slTriggerPxType": "last",
                 }
             )
-        return [attach_payload] if attach_payload else None
+        if not attach_payload:
+            return None
+        # OKX copies attachAlgoClOrdId to the resulting algo order's
+        # algoClOrdId: the only field that ties an attached TP/SL to this
+        # entry (the algo list shows no parent ordId and ignores an ordId
+        # filter), so _confirm_attached_protection matches on it.
+        attach_payload["attachAlgoClOrdId"] = self._generate_client_order_id("tai2at")
+        return [attach_payload]
 
     async def _place_position_protection(
         self,
@@ -14449,12 +14475,25 @@ class MarketService:
         order_id: str,
         take_profit_price: float | None,
         stop_loss_price: float | None,
+        attach_client_id: str | None = None,
     ) -> bool:
-        """Confirm that OKX accepted the TP/SL attachment and cache its metadata."""
+        """Confirm that OKX accepted the TP/SL attachment and cache its metadata.
+
+        Matches the algo by ``attach_client_id`` (the ``attachAlgoClOrdId``
+        sent with the order); without it the attachment cannot be identified
+        and the caller falls back to a standalone algo.
+        """
+        if not attach_client_id:
+            self._emit_debug(
+                f"Attached TP/SL for {symbol} has no attachAlgoClOrdId; cannot confirm"
+            )
+            return False
         attempts = 3
         remote_entry: dict[str, Any] | None = None
         for attempt in range(attempts):
-            remote_entry = await self._fetch_algo_order(symbol=symbol, order_id=str(order_id))
+            remote_entry = await self._fetch_algo_order(
+                symbol=symbol, algo_client_id=attach_client_id
+            )
             if remote_entry:
                 break
             await asyncio.sleep(0.35)

@@ -1,6 +1,11 @@
 # Change Log
 
 ## 2026-12-01
+- **Attached TP/SL confirmation: search `oco` algos and match only this entry's attachment.** Two bugs in `_confirm_attached_protection` / `_fetch_algo_order`:
+  - Only `ordType="conditional"` was searched, but OKX files a TP and SL attached together as an `oco` algo. The attachment was never found ("not visible on OKX after 3 checks"), so a standalone algo was placed on top of it every time (GIGADEV, ASTS, CRWV — CRWV had two stops).
+  - With no match, `_select_entry` returned the first algo listed for the symbol, live or history. Live 2026-12-01 15:59 NBIS "confirmed" the previous day's finished TP/SL (94.93 / 101.72); the real attachment happened to be in place, but a failed attachment would have left the position unprotected and believed protected. The algo list carries no parent `ordId` (and the pending endpoint ignores an `ordId` filter), so matching by order was never possible.
+  - The attachment now carries a unique `attachAlgoClOrdId` (`_build_attach_algo_orders`), which OKX copies to the algo's `algoClOrdId`; the confirmation matches on it across `conditional` and `oco`, live then history, with no fallback. Without the id it reports unconfirmed and the standalone algo is placed.
+  - Tests: `tests/test_attached_protection.py` (9).
 - **Candle fetches: log OKX rejections; the wick_rejection trigger retries.** About once per trigger since 2026-11-28 a coin's wake profile read "avg 1m range unknown" (17 times, mixed liquid coins, no error logged). python-okx returns the JSON body whatever the HTTP status, so a rejected request (most likely 50011 rate limit: the trigger's ~40 candle requests in ~5s on top of the poller's) came back as `{"code": "50011", "data": []}`, and `_safe_data` turned it into "no candles". The 1H refresh had the same hole but silently kept its cached candles.
   - `_fetch_ohlcv_bar` now delegates one request to `_request_ohlcv`, which treats a non-zero OKX `code` as a failure and logs it (`OHLCV fetch rejected for X (bar): OKX code …`).
   - `retries=` re-requests a rejected or empty response after `WR_CANDLE_RETRY_DELAY_SECONDS` (0.4s), never after a timeout. `fetch_wr_1m_candles` and `refresh_timeframe_candles` use `WR_CANDLE_RETRIES` (2); other callers keep a single attempt.
