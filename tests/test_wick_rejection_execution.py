@@ -332,7 +332,9 @@ def _execute(
     notional_mode: str | None = None,
     trade_mode: str = "cross",
     balance: float = 150.0,
+    spec: dict[str, Any] | None = None,
 ) -> tuple[bool, dict[str, Any], list[str]]:
+    inst = spec or {"lot_size": 0.01, "min_size": 0.01, "tick_size": 0.01}
     async def scenario() -> tuple[bool, dict[str, Any], list[str]]:
         service = MarketService(
             state_service=_DummyState(), enable_websocket=False,
@@ -342,7 +344,7 @@ def _execute(
         service._market_api = None
         service._public_api = None
         service._funding_api = None
-        service._instrument_specs[SYMBOL] = {"lot_size": 0.01, "min_size": 0.01, "tick_size": 0.01}
+        service._instrument_specs[SYMBOL] = dict(inst)
         submitted: dict[str, Any] = {}
         log: list[str] = []
 
@@ -375,7 +377,7 @@ def _execute(
                     if trade_mode == "isolated" else {}
                 ),
             },
-            "execution": {"enabled": True, "trade_mode": trade_mode, "order_type": "market", "min_size": 0.01},
+            "execution": {"enabled": True, "trade_mode": trade_mode, "order_type": "market", "min_size": inst["min_size"]},
             "positions": [],
         }
         decision = {
@@ -490,3 +492,73 @@ class TestIsolatedExecution:
         assert ok is True
         assert payload["size"] == pytest.approx(0.5)
         assert payload["leverage"] == pytest.approx(5.0)
+
+
+class TestContractValue:
+    """OKX ``sz`` is in contracts: sz = base tokens / ctVal, for every ctVal.
+
+    Live 2026-11-30 VANA and 2026-12-01 RIVER (ctVal 0.1): the division only
+    ran for ctVal > 1, so 206 RIVER (50 margin × 5x) went out as sz=206 =
+    20.6 RIVER, a tenth of the intended size.  Harness: price 100, 20 margin
+    × 5x = 100 notional = 1 base token.
+    """
+
+    @pytest.mark.parametrize(
+        "ct_val,lot,expected_sz",
+        [
+            (0.1, 1.0, 10.0),     # RIVER / VANA
+            (0.01, 1.0, 100.0),   # BTC
+            (1.0, 0.01, 1.0),
+            (10.0, 0.01, 0.1),
+            (1000.0, 0.0001, 0.001),
+        ],
+    )
+    def test_size_is_contracts(
+        self, monkeypatch: pytest.MonkeyPatch, ct_val: float, lot: float, expected_sz: float
+    ) -> None:
+        ok, payload, _ = _execute(
+            monkeypatch, {},
+            spec={"lot_size": lot, "min_size": lot, "tick_size": 0.01, "ct_val": ct_val},
+        )
+        assert ok is True
+        assert payload["size"] == pytest.approx(expected_sz)
+        # Notional = contracts × ctVal × price = margin × leverage.
+        assert payload["size"] * ct_val * 100.0 == pytest.approx(100.0)
+
+    def test_river_like_order(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """50 margin × 5x at 100 = 2.5 RIVER = 25 contracts of 0.1."""
+        ok, payload, _ = _execute(
+            monkeypatch, {"_margin_usd": 50.0}, balance=300.0,
+            spec={"lot_size": 1.0, "min_size": 1.0, "tick_size": 0.0001, "ct_val": 0.1},
+        )
+        assert ok is True
+        assert payload["size"] == pytest.approx(25.0)
+        assert payload["reference_price"] == pytest.approx(10.0)  # ctVal × price
+
+    def test_min_size_is_checked_in_contracts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """0.5 base token = 5 contracts of 0.1 ≥ min 1 contract: not blocked.
+        (The old check compared 0.5 tokens with min_size 1 and skipped it.)"""
+        ok, payload, _ = _execute(
+            monkeypatch, {"_margin_usd": 10.0},
+            spec={"lot_size": 1.0, "min_size": 1.0, "tick_size": 0.01, "ct_val": 0.1},
+        )
+        assert ok is True
+        assert payload["size"] == pytest.approx(5.0)
+
+    def test_lot_is_applied_in_contracts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """1.234 tokens / 0.1 = 12.34 contracts → 12 (lot 1), not 1 token = 10."""
+        ok, payload, _ = _execute(
+            monkeypatch, {"_margin_usd": 24.68},
+            spec={"lot_size": 1.0, "min_size": 1.0, "tick_size": 0.01, "ct_val": 0.1},
+        )
+        assert ok is True
+        assert payload["size"] == pytest.approx(12.0)
+
+    def test_below_min_contracts_is_blocked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """0.05 token = 0.5 contract of 0.1 < min 1 contract."""
+        ok, payload, _ = _execute(
+            monkeypatch, {"_margin_usd": 1.0},
+            spec={"lot_size": 1.0, "min_size": 1.0, "tick_size": 0.01, "ct_val": 0.1},
+        )
+        assert ok is False
+        assert payload == {}

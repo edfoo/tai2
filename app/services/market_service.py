@@ -11641,40 +11641,43 @@ class MarketService:
                 )
                 raw_size = _tier_size
 
-        if raw_size < min_size:
+        # min_size and the lot size are OKX *contract* units, while raw_size is
+        # in base tokens: compare and quantize in contracts (raw_size / ct_val).
+        raw_contracts = raw_size / ct_val
+        if raw_contracts < min_size:
             self._emit_debug(
-                f"Execution skipped for {symbol}: computed size {raw_size:.6f} below minimum {min_size}"
+                f"Execution skipped for {symbol}: computed size {raw_contracts:.6f} contracts below minimum {min_size}"
             )
             self._record_execution_feedback(
                 symbol,
-                f"Blocked: computed size {raw_size:.6f} is below instrument minimum {min_size} (too little capital or notional too small)",
+                f"Blocked: computed size {raw_contracts:.6f} contracts is below instrument minimum {min_size} (too little capital or notional too small)",
                 level="warning",
-                meta={"raw_size": raw_size, "min_size": min_size, "action": action},
+                meta={"raw_size": raw_size, "contracts": raw_contracts, "min_size": min_size, "action": action},
             )
             return False
 
-        quantized_size = self._quantize_order_size(symbol, raw_size)
+        quantized_size = self._quantize_order_size(symbol, raw_contracts)
         if quantized_size is None or quantized_size <= 0:
-            self._emit_debug(f"Execution skipped for {symbol}: size {raw_size:.6f} below lot size")
+            self._emit_debug(f"Execution skipped for {symbol}: size {raw_contracts:.6f} contracts below lot size")
             self._record_execution_feedback(
                 symbol,
-                f"Blocked: size {raw_size:.6f} rounds to zero after lot-size quantization (too small to place)",
+                f"Blocked: size {raw_contracts:.6f} contracts rounds to zero after lot-size quantization (too small to place)",
                 level="warning",
-                meta={"raw_size": raw_size, "action": action},
+                meta={"raw_size": raw_size, "contracts": raw_contracts, "action": action},
             )
             return False
         if quantized_size < min_size:
             self._emit_debug(
-                f"Execution skipped for {symbol}: quantized size {quantized_size:.6f} below minimum {min_size}"
+                f"Execution skipped for {symbol}: quantized size {quantized_size:.6f} contracts below minimum {min_size}"
             )
             self._record_execution_feedback(
                 symbol,
-                f"Blocked: quantized size {quantized_size:.6f} is below instrument minimum {min_size}",
+                f"Blocked: quantized size {quantized_size:.6f} contracts is below instrument minimum {min_size}",
                 level="warning",
                 meta={"quantized_size": quantized_size, "min_size": min_size, "action": action},
             )
             return False
-        raw_size = quantized_size
+        raw_size = quantized_size * ct_val
 
         if (
             not reduce_only
@@ -11902,7 +11905,12 @@ class MarketService:
         # Convert raw_size (base-token units) to OKX contract units for submission.
         # raw_size = notional / last_price (base tokens); OKX sz = raw_size / ct_val (contracts).
         # Re-quantize at contract granularity so the sz field is a valid lot multiple.
-        if ct_val > 1.0:
+        # Every ctVal other than 1 needs the division, including ctVal < 1
+        # (BTC 0.01, RIVER/VANA 0.1).  It used to run only for ctVal > 1, so
+        # live 2026-11-30 VANA and 2026-12-01 RIVER (ctVal 0.1) sent the
+        # base-token count as the contract count: 206 RIVER went out as sz=206
+        # = 20.6 RIVER, a tenth of the 50 USDT margin.
+        if abs(ct_val - 1.0) > 1e-12:
             _okx_sz = raw_size / ct_val
             _okx_sz_quantized = self._quantize_order_size(symbol, _okx_sz)
             if _okx_sz_quantized is not None and _okx_sz_quantized > 0:
@@ -11921,7 +11929,7 @@ class MarketService:
                 f"(notional ≈ {okx_sz * ct_val * last_price:.4f} USDT)"
             )
         else:
-            # ct_val == 1.0: raw_size is already in contract units.
+            # ct_val == 1.0: base tokens and contracts are the same unit.
             # Re-quantize defensively to guard against any floating-point drift
             # introduced by chunking, equity-clip, or downsize logic above.
             _okx_sz_quantized = self._quantize_order_size(symbol, raw_size)

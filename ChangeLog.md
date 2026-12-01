@@ -1,6 +1,10 @@
 # Change Log
 
 ## 2026-12-01
+- **Live order size: convert base tokens to contracts for every ctVal, including below 1.** Live 2026-12-01 06:59 RIVER (ctVal 0.1): WR sized 50 margin × 5x = 250 notional = 206 RIVER, but the order went out as `sz=206` contracts = 20.6 RIVER (about 25 notional, 5 margin; profit 0.43 instead of about 4.70). Same on 2026-11-30 19:59 VANA (ctVal 0.1). `handle_llm_decision` divided by ctVal only when `ct_val > 1.0` (since `f7ddca0`, March), so every symbol with ctVal < 1 (BTC 0.01, ETH 0.1, …) was undersized by that factor. The backtest (`compute_order_size`) always divided, so this was also a parity gap.
+  - The division now runs whenever ctVal ≠ 1.
+  - The min-size and lot-size checks before it compare and quantize in contracts (`raw_size / ct_val`); they compared base tokens with contract limits.
+  - Tests: `TestContractValue` (9) in `tests/test_wick_rejection_execution.py`; five fail on the old code (all ctVal < 1).
 - **Telegram alerts: retry, report the real result, send in the background.** Live 06:59:30, RIVER open: the one Telegram request failed after ~0.4s with an httpx error whose message is empty (logged as "Telegram error — "), nothing retried, and `_maybe_send_trade_alert` still logged "notification sent OK" because `send_alert` swallowed the error and returned nothing.
   - `alert_service.send_alert` returns True/False and retries up to 3 attempts (waits 1s, 3s; Telegram's `retry_after` on 429) on connection errors, 429 and 5xx; other 4xx (bad token/chat) fail at once. Failures are logged as `ExcType: message`, never blank.
   - `_maybe_send_trade_alert` delivers in a background task (references kept in `_alert_tasks`), so retries never delay the order path or the trigger's `execute_lock`, and logs "sent OK" or a WARNING "NOT delivered" from the real result.
