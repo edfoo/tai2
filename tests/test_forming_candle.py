@@ -281,6 +281,7 @@ class TestLiveClosedSnapshot:
         fake = types.SimpleNamespace(
             _ohlcv_fetch_limit=5, _acquire_candle_slot=_slot, _safe_data=MarketService._safe_data
         )
+        fake._request_ohlcv = lambda *a: MarketService._request_ohlcv(fake, *a)
         cache: dict[Any, Any] = {}
 
         async def _run() -> None:

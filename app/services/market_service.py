@@ -252,6 +252,12 @@ class MarketService:
     # refresh, 1H refresh and 1m candles seconds before the close).  Sharing
     # the main pool, those calls queued behind the poller for 30-40s.
     WR_CANDLE_CLIENT_POOL_SIZE = 4
+    # A rejected or empty candle fetch for the wick_rejection trigger is
+    # retried (not after a timeout: 15s already runs past the close).  OKX
+    # answers a rate-limited request with an error code and empty data, which
+    # used to read as "no candles" (wake profile "avg 1m range unknown").
+    WR_CANDLE_RETRIES = 2
+    WR_CANDLE_RETRY_DELAY_SECONDS = 0.4
     # Pool size for the long/short-ratio TradingDataAPI clients. The L/S ratio
     # endpoint is fetched once per symbol per refresh (concurrently across
     # symbols), so a smaller pool than candles suffices; 4 keeps latency low
@@ -7089,7 +7095,9 @@ class MarketService:
         ``[]`` and the strategy vetoes, rather than measuring stale candles.
         """
         with _wr_candle_priority():
-            return await self._fetch_ohlcv_bar(symbol, "1m", {}, limit=max(1, int(limit)))
+            return await self._fetch_ohlcv_bar(
+                symbol, "1m", {}, limit=max(1, int(limit)), retries=self.WR_CANDLE_RETRIES
+            )
 
     async def refresh_timeframe_candles(self, symbol: str, bar: str) -> int:
         """Refetch ``bar`` candles for ``symbol`` into ``_latest_ohlcv_tf``.
@@ -7099,7 +7107,8 @@ class MarketService:
         """
         with _wr_candle_priority():
             rows = await self._fetch_ohlcv_bar(
-                symbol, bar, self._latest_ohlcv_tf, cache_key=(symbol, bar)
+                symbol, bar, self._latest_ohlcv_tf, cache_key=(symbol, bar),
+                retries=self.WR_CANDLE_RETRIES,
             )
         return len(rows or [])
 
@@ -7169,6 +7178,7 @@ class MarketService:
         *,
         limit: int | None = None,
         cache_key: Any = None,
+        retries: int = 0,
     ) -> list[list[Any]]:
         """Fetch OHLCV candles for an explicit ``bar`` timeframe with cached fallback.
 
@@ -7180,66 +7190,87 @@ class MarketService:
         ``limit`` overrides the default ``_ohlcv_fetch_limit`` — the screener's
         recent-activity fetch only needs a handful of bars and should not pull
         200 per symbol.
+
+        ``retries`` re-requests a rejected or empty response after
+        ``WR_CANDLE_RETRY_DELAY_SECONDS`` (never after a timeout).  When every
+        attempt fails the cached candles (or ``[]``) are returned.
         """
         fetch_limit = max(1, int(limit or self._ohlcv_fetch_limit))
         # Per-bar caches are keyed by symbol; the shared multi-bar cache
         # (``_latest_ohlcv_tf``) is keyed by ``(symbol, bar)``.
         key = cache_key if cache_key is not None else symbol
-        cached = cache.get(key)
+        attempts = max(0, int(retries)) + 1
+        for attempt in range(1, attempts + 1):
+            data, reason = await self._request_ohlcv(symbol, bar, fetch_limit)
+            if data:
+                cache[key] = data
+                if attempt > 1:
+                    self._emit_debug(
+                        f"OHLCV fetch for {symbol} ({bar}) succeeded on attempt {attempt}"
+                    )
+                return data
+            if reason == "timeout" or attempt >= attempts:
+                break
+            self._emit_debug(
+                f"OHLCV fetch for {symbol} ({bar}) failed ({reason}); "
+                f"retry {attempt}/{attempts - 1} in {self.WR_CANDLE_RETRY_DELAY_SECONDS:g}s"
+            )
+            await asyncio.sleep(self.WR_CANDLE_RETRY_DELAY_SECONDS)
+        return cache.get(key) or []
+
+    async def _request_ohlcv(
+        self, symbol: str, bar: str, limit: int
+    ) -> tuple[list[list[Any]], str | None]:
+        """One candle request: ``(rows, None)`` on success, else ``([], reason)``.
+
+        python-okx returns the JSON body whatever the HTTP status, so a
+        rejected request (e.g. 50011 rate limit) arrives as a dict with a
+        non-zero ``code`` and empty ``data``; it is logged with its code here
+        instead of passing silently as "no candles".
+        """
         slot = await self._acquire_candle_slot()
         if slot is not None:
             candle_api, candle_sem = slot
-            try:
-                response = await asyncio.wait_for(
-                    asyncio.to_thread(
-                        candle_api.get_candlesticks,
-                        instId=symbol,
-                        bar=bar,
-                        limit=fetch_limit,
-                    ),
-                    timeout=15.0,
-                )
-            except asyncio.TimeoutError:
-                logger.warning("OHLCV fetch timed out for %s (%s) (15s)", symbol, bar)
-                self._emit_debug(f"OHLCV fetch fallback for {symbol} ({bar}): timeout (15s)")
-                return cached or []
-            except Exception as exc:  # pragma: no cover - network failures
-                logger.warning("OHLCV fetch failed for %s (%s): %s", symbol, bar, exc)
-                self._emit_debug(f"OHLCV fetch fallback for {symbol} ({bar}): {exc}")
-                return cached or []
-            finally:
-                candle_sem.release()
+            call = asyncio.to_thread(
+                candle_api.get_candlesticks, instId=symbol, bar=bar, limit=limit
+            )
         else:
             # Pool unavailable (python-okx missing) — fall back to the shared
             # client path, serialized by its per-client semaphore.
             candle_api = self._market_api_prod or self._market_api
             if not candle_api:
-                return cached or []
-            candle_sem = self._market_api_prod_sem if self._market_api_prod else self._market_api_sem
-            try:
-                response = await asyncio.wait_for(
-                    self._guarded_to_thread(
-                        candle_sem,
-                        candle_api.get_candlesticks,
-                        instId=symbol,
-                        bar=bar,
-                        limit=fetch_limit,
-                    ),
-                    timeout=15.0,
+                return [], "no client"
+            candle_sem = None
+            sem = self._market_api_prod_sem if self._market_api_prod else self._market_api_sem
+            call = self._guarded_to_thread(
+                sem, candle_api.get_candlesticks, instId=symbol, bar=bar, limit=limit
+            )
+        try:
+            response = await asyncio.wait_for(call, timeout=15.0)
+        except asyncio.TimeoutError:
+            logger.warning("OHLCV fetch timed out for %s (%s) (15s)", symbol, bar)
+            self._emit_debug(f"OHLCV fetch fallback for {symbol} ({bar}): timeout (15s)")
+            return [], "timeout"
+        except Exception as exc:  # pragma: no cover - network failures
+            logger.warning("OHLCV fetch failed for %s (%s): %s", symbol, bar, exc)
+            self._emit_debug(f"OHLCV fetch fallback for {symbol} ({bar}): {exc}")
+            return [], f"{type(exc).__name__}: {exc}"
+        finally:
+            if candle_sem is not None:
+                candle_sem.release()
+        if isinstance(response, dict):
+            code = str(response.get("code", "0") or "0")
+            if code != "0":
+                msg = str(response.get("msg") or "")[:200]
+                logger.warning(
+                    "OHLCV fetch rejected for %s (%s): OKX code %s %s", symbol, bar, code, msg
                 )
-            except asyncio.TimeoutError:
-                logger.warning("OHLCV fetch timed out for %s (%s) (15s)", symbol, bar)
-                self._emit_debug(f"OHLCV fetch fallback for {symbol} ({bar}): timeout (15s)")
-                return cached or []
-            except Exception as exc:  # pragma: no cover - network failures
-                logger.warning("OHLCV fetch failed for %s (%s): %s", symbol, bar, exc)
-                self._emit_debug(f"OHLCV fetch fallback for {symbol} ({bar}): {exc}")
-                return cached or []
+                self._emit_debug(f"OHLCV fetch rejected for {symbol} ({bar}): OKX code {code} {msg}")
+                return [], f"OKX code {code}"
         data = self._safe_data(response)
         if data:
-            cache[key] = data
-            return data
-        return cached or []
+            return data, None
+        return [], "empty response"
 
     def _compute_custom_metrics(self, symbol: str, order_book: dict[str, Any]) -> dict[str, Any]:
         """Derive proprietary metrics (CVD/OFI/footprint/etc.) from cached trades and current depth."""

@@ -114,7 +114,7 @@ class TestWrPriorityPool:
     def test_trigger_fetches_run_with_priority(self, monkeypatch: pytest.MonkeyPatch) -> None:
         seen: list[tuple[str, bool]] = []
 
-        async def fake_fetch(self, symbol, bar, cache, *, limit=None, cache_key=None):
+        async def fake_fetch(self, symbol, bar, cache, *, limit=None, cache_key=None, retries=0):
             seen.append((bar, msmod._WR_CANDLE_PRIORITY.get()))
             return [[1]]
 
@@ -142,3 +142,96 @@ class TestWrPriorityPool:
         assert len(main) == MarketService.CANDLE_CLIENT_POOL_SIZE
         assert len(wr) == MarketService.WR_CANDLE_CLIENT_POOL_SIZE
         assert not {id(c) for c, _ in main} & {id(c) for c, _ in wr}
+
+
+class TestRejectedCandleFetch:
+    """OKX rejections (e.g. 50011 rate limit) and wick_rejection retries.
+
+    python-okx returns the JSON body whatever the HTTP status, so a rejected
+    request arrived as ``{"code": "50011", "data": []}`` and silently read as
+    "no candles" (live: about one "avg 1m range unknown" per trigger).
+    """
+
+    RATE_LIMIT = {"code": "50011", "msg": "Too Many Requests", "data": []}
+    OK = {"code": "0", "msg": "", "data": [["1", "2"]]}
+
+    def _svc(self, responses: list[Any], monkeypatch: pytest.MonkeyPatch):
+        svc = _bare_service()
+        calls: list[str] = []
+        log: list[str] = []
+        sleeps: list[float] = []
+
+        class _Api:
+            def get_candlesticks(self, instId: str, bar: str, limit: int) -> Any:
+                calls.append(bar)
+                out = responses.pop(0)
+                if isinstance(out, BaseException):
+                    raise out
+                return out
+
+        async def _slot() -> tuple[Any, asyncio.Semaphore]:
+            sem = asyncio.Semaphore(1)
+            await sem.acquire()
+            return _Api(), sem
+
+        async def _no_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        svc._ohlcv_fetch_limit = 5
+        svc._acquire_candle_slot = _slot
+        svc._emit_debug = log.append
+        svc._latest_ohlcv_tf = {}
+        monkeypatch.setattr(msmod.asyncio, "sleep", _no_sleep)
+        return svc, calls, log, sleeps
+
+    def test_rejection_is_logged_with_its_code(self, monkeypatch, caplog) -> None:
+        svc, calls, log, _ = self._svc([self.RATE_LIMIT], monkeypatch)
+        with caplog.at_level("WARNING", logger=msmod.__name__):
+            rows = asyncio.run(svc._fetch_ohlcv_bar("A-USDT-SWAP", "5m", {}))
+        assert rows == []
+        assert calls == ["5m"]  # poller-style call: no retry
+        assert "OKX code 50011 Too Many Requests" in caplog.text
+        assert any("rejected" in m and "50011" in m for m in log)
+
+    def test_rejection_falls_back_to_cache(self, monkeypatch) -> None:
+        svc, _, _, _ = self._svc([self.RATE_LIMIT], monkeypatch)
+        cache = {"A-USDT-SWAP": [["old"]]}
+        assert asyncio.run(svc._fetch_ohlcv_bar("A-USDT-SWAP", "5m", cache)) == [["old"]]
+
+    def test_wr_1m_fetch_retries_a_rejection(self, monkeypatch) -> None:
+        svc, calls, log, sleeps = self._svc([self.RATE_LIMIT, self.OK], monkeypatch)
+        rows = asyncio.run(svc.fetch_wr_1m_candles("A-USDT-SWAP"))
+        assert rows == self.OK["data"]
+        assert calls == ["1m", "1m"]
+        assert sleeps == [MarketService.WR_CANDLE_RETRY_DELAY_SECONDS]
+        assert any("succeeded on attempt 2" in m for m in log)
+
+    def test_wr_1m_fetch_retries_an_empty_response(self, monkeypatch) -> None:
+        svc, calls, _, _ = self._svc([{"code": "0", "data": []}, self.OK], monkeypatch)
+        assert asyncio.run(svc.fetch_wr_1m_candles("A-USDT-SWAP")) == self.OK["data"]
+        assert len(calls) == 2
+
+    def test_wr_1m_fetch_gives_up_after_retries(self, monkeypatch) -> None:
+        svc, calls, _, sleeps = self._svc([self.RATE_LIMIT] * 3, monkeypatch)
+        assert asyncio.run(svc.fetch_wr_1m_candles("A-USDT-SWAP")) == []
+        assert len(calls) == 1 + MarketService.WR_CANDLE_RETRIES
+        assert len(sleeps) == MarketService.WR_CANDLE_RETRIES
+
+    def test_wr_1h_refresh_retries_and_updates_cache(self, monkeypatch) -> None:
+        svc, calls, _, _ = self._svc([self.RATE_LIMIT, self.OK], monkeypatch)
+        svc._latest_ohlcv_tf = {("A-USDT-SWAP", "1H"): [["stale"]]}
+        n = asyncio.run(svc.refresh_timeframe_candles("A-USDT-SWAP", "1H"))
+        assert n == 1
+        assert svc._latest_ohlcv_tf[("A-USDT-SWAP", "1H")] == self.OK["data"]
+        assert calls == ["1H", "1H"]
+
+    def test_timeout_is_not_retried(self, monkeypatch) -> None:
+        svc, calls, _, sleeps = self._svc([], monkeypatch)
+
+        async def _timeout(coro, timeout):
+            coro.close()
+            raise asyncio.TimeoutError
+
+        monkeypatch.setattr(msmod.asyncio, "wait_for", _timeout)
+        assert asyncio.run(svc.fetch_wr_1m_candles("A-USDT-SWAP")) == []
+        assert sleeps == []
