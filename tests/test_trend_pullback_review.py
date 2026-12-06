@@ -9,8 +9,9 @@ from app.services.strategies.trend_pullback import TrendPullbackStrategy
 SYM = "TEST-USDT-SWAP"
 
 
-def _snapshot(curr: dict[str, float], *, htf: bool = True) -> dict[str, Any]:
-    prev = {"ts": 0, "open": 99.5, "high": 99.8, "low": 98.8, "close": 99.0, "volume": 10.0}
+def _snapshot(curr: dict[str, float], *, htf: bool = True,
+              prev: dict[str, float] | None = None) -> dict[str, Any]:
+    prev = prev or {"ts": 0, "open": 99.5, "high": 99.8, "low": 98.8, "close": 99.0, "volume": 10.0}
     block: dict[str, Any] = {
         "atr_pct": 1.5, "adx": {"value": 25.0},
         "moving_averages": {"ema_21": 100.0},
@@ -30,7 +31,7 @@ def _evaluate(curr: dict[str, float], **kw: Any) -> tuple[Any, list[str]]:
     )
     cfg = {"enabled": True, "analysis_timeframe": None, "htf_regime_preference": "off",
            "use_vwap_as_level": False, "require_poc_proximity": False,
-           "use_structural_sizing": False, **kw}
+           "use_structural_sizing": False, "require_trend_side_approach": False, **kw}
     return TrendPullbackStrategy().evaluate(SYM, _snapshot(curr), cfg, helpers), log
 
 
@@ -62,7 +63,56 @@ class TestCompletedPullback:
         )
         cfg = {"enabled": True, "analysis_timeframe": None, "htf_regime_preference": "off",
                "use_vwap_as_level": False, "require_poc_proximity": False,
-               "use_structural_sizing": False, "require_completed_pullback": True}
+               "use_structural_sizing": False, "require_completed_pullback": True,
+               "require_trend_side_approach": False}
         signal = TrendPullbackStrategy().evaluate(SYM, _snapshot(HAMMER, htf=False), cfg, helpers)
         assert not any("pullback touch not completed" in line for line in log)
         assert signal is not None and signal.direction == "buy"
+
+
+class TestTrendSideApproach:
+    """In an uptrend a long needs price to come DOWN to the level: previous
+    close above it, last candle reaching it.  Rising into the EMA from below
+    is resistance, not a pullback."""
+
+    def _run(self, prev: dict[str, float], curr: dict[str, float]) -> tuple[Any, list[str]]:
+        log: list[str] = []
+        helpers = StrategyHelpers(
+            extract_float=lambda v: None if v is None else float(v),
+            emit_debug=log.append, get_last_price=lambda s: 100.3,
+            compute_footprint=lambda s: {},
+        )
+        cfg = {"enabled": True, "analysis_timeframe": None, "htf_regime_preference": "off",
+               "use_vwap_as_level": False, "require_poc_proximity": False,
+               "use_structural_sizing": False}   # approach on by default
+        snap = _snapshot(curr, prev={"ts": 0, "volume": 10.0, **prev})
+        return TrendPullbackStrategy().evaluate(SYM, snap, cfg, helpers), log
+
+    def test_rising_into_the_ema_from_below_is_blocked(self) -> None:
+        signal, log = self._run({"open": 98.8, "high": 99.2, "low": 98.6, "close": 99.0}, HAMMER)
+        assert signal is None
+        assert any("approach(long=blocked" in line for line in log)
+
+    def test_coming_down_to_the_ema_from_above_passes(self) -> None:
+        # Previous close 100.6 above EMA 100; last candle dips to 99.95 and
+        # closes 100.8 with a 58% lower wick.
+        prev = {"open": 101.0, "high": 101.2, "low": 100.5, "close": 100.6}
+        curr = {"open": 100.5, "high": 100.9, "low": 99.95, "close": 100.8}
+        signal, _ = self._run(prev, curr)
+        assert signal is not None and signal.direction == "buy"
+
+    def test_default_is_on_and_extension_gate_off(self) -> None:
+        from app.services.strategies.defaults import strategy_defaults
+
+        d = strategy_defaults("trend_pullback")
+        assert d["require_trend_side_approach"] is True
+        assert d["max_pullback_extension_atr"] == 0.0
+
+
+def test_ui_number_helper_keeps_zero() -> None:
+    from app.ui.pages import _num_or
+
+    assert _num_or(0, 2.0) == 0.0
+    assert _num_or(None, 2.0) == 2.0
+    assert _num_or("", 2.0) == 2.0
+    assert _num_or("1.5", 2.0) == 1.5

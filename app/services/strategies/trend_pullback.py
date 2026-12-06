@@ -233,6 +233,12 @@ class TrendPullbackStrategy:
         # pullback is genuinely completed. Rejects pullbacks that only wick-touch
         # but fail to reclaim, the "fake touch" where a tight stop is wick-bait.
         require_completed_pullback = bool(cfg.get("require_completed_pullback", False))
+        # ── Trend-side approach gate ─────────────────────────────────
+        # The pullback must reach the level from the trend side: for a long the
+        # previous candle closed above the level and the last candle's low came
+        # down to it (mirrored for shorts).  Price rising *into* the EMA from
+        # below in an uptrend is resistance, not a pullback.
+        require_trend_side_approach = bool(cfg.get("require_trend_side_approach", False))
 
         # ── Snapshot data ─────────────────────────────────────────────
         market_data: dict[str, Any] = snapshot.get("market_data") or {}
@@ -369,6 +375,7 @@ class TrendPullbackStrategy:
         long_level_touched = False
         short_level_touched = False
         touched_levels: list[str] = []
+        touched_values: list[float] = []
 
         def _near(level: float | None) -> bool:
             return (
@@ -381,10 +388,12 @@ class TrendPullbackStrategy:
             long_level_touched = True
             short_level_touched = True
             touched_levels.append(f"EMA{pullback_ema_len}")
+            touched_values.append(pullback_ema)
         if use_vwap_as_level and _near(vwap_value):
             long_level_touched = True
             short_level_touched = True
             touched_levels.append("VWAP")
+            touched_values.append(vwap_value)
 
         if not touched_levels:
             helpers.emit_debug(
@@ -425,6 +434,23 @@ class TrendPullbackStrategy:
                             f"level={pullback_levels_for_check[0]:.6g} required)"
                         )
                         return None
+
+        # ── Trend-side approach ──────────────────────────────────────
+        approach_ok_long = True
+        approach_ok_short = True
+        if require_trend_side_approach:
+            approach_ok_long = approach_ok_short = False
+            _oc = indicators.get("ohlcv") or []
+            if len(_oc) >= 2 and isinstance(_oc[-1], dict) and isinstance(_oc[-2], dict):
+                _prev_c = helpers.extract_float(_oc[-2].get("close"))
+                _last_lo = helpers.extract_float(_oc[-1].get("low"))
+                _last_hi = helpers.extract_float(_oc[-1].get("high"))
+                if None not in (_prev_c, _last_lo, _last_hi):
+                    for _lvl in touched_values:
+                        if _prev_c > _lvl and _last_lo <= _lvl * (1.0 + proximity):
+                            approach_ok_long = True
+                        if _prev_c < _lvl and _last_hi >= _lvl * (1.0 - proximity):
+                            approach_ok_short = True
 
         # ── Bullish/bearish candle confirmation ─────────────────────
         candle_long_ok = True
@@ -500,6 +526,7 @@ class TrendPullbackStrategy:
         buy_signal = (
             want_long
             and long_level_touched
+            and approach_ok_long
             and candle_long_ok
             and poc_proximity_ok
             and extension_ok_long
@@ -508,6 +535,7 @@ class TrendPullbackStrategy:
         sell_signal = (
             want_short
             and short_level_touched
+            and approach_ok_short
             and candle_short_ok
             and poc_proximity_ok
             and extension_ok_short
@@ -521,6 +549,11 @@ class TrendPullbackStrategy:
             ]
             if require_poc_proximity:
                 parts.append(f"poc_prox={'ok' if poc_proximity_ok else 'blocked'}")
+            if require_trend_side_approach:
+                parts.append(
+                    f"approach(long={'ok' if approach_ok_long else 'blocked'}, "
+                    f"short={'ok' if approach_ok_short else 'blocked'})"
+                )
             if require_htf_trend:
                 if not htf_available:
                     parts.append("HTF=skipped(no data)")

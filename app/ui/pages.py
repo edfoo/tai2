@@ -103,6 +103,20 @@ if DEFAULT_FRONTEND_TIMEZONE not in TIMEZONE_OPTIONS:
     TIMEZONE_OPTIONS.insert(0, DEFAULT_FRONTEND_TIMEZONE)
 
 
+def _num_or(value: Any, default: float) -> float:
+    """Number from a config value or UI input; ``default`` only when blank.
+
+    ``float(x or default)`` turned an explicit 0 ("disabled" for many gates)
+    into the default, so those gates could not be switched off from the UI.
+    """
+    if value is None or value == "":
+        return float(default)
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def register_pages(app: FastAPI) -> None:
     settings = get_settings()
     try:
@@ -5338,14 +5352,14 @@ def register_pages(app: FastAPI) -> None:
                         with ui.row().classes("w-full flex-wrap gap-4 items-start mt-1"):
                             tp_min_adx_input = ui.number(
                                 label="Min ADX",
-                                value=float(_tp_cfg.get("min_adx") or 20.0),
+                                value=_num_or(_tp_cfg.get("min_adx"), 18.0),
                                 min=0, max=100, step=1, precision=0,
                             ).classes("w-32").props(
                                 "hint='Require a real trend (not chop)' persistent-hint"
                             )
                             tp_max_adx_entry_input = ui.number(
                                 label="Max ADX for entry",
-                                value=float(_tp_cfg.get("max_adx_for_entry") or 30.0),
+                                value=_num_or(_tp_cfg.get("max_adx_for_entry"), 30.0),
                                 min=0, max=100, step=1, precision=0,
                             ).classes("w-40").props(
                                 "hint='Block when trend already extended (pullback likely reversal)' persistent-hint"
@@ -5466,15 +5480,21 @@ def register_pages(app: FastAPI) -> None:
                                 value=bool(_tp_cfg.get("require_completed_pullback", False)),
                             ).props("dense color=primary")
                             ui.label("Level touch alone isn't enough — price must reclaim the EMA/VWAP with a close on the trend side, not just wick into it.").classes("text-xs text-slate-500")
+                        with ui.row().classes("w-full flex-wrap gap-4 items-center mt-1"):
+                            tp_require_approach_switch = ui.switch(
+                                "Require trend-side approach",
+                                value=bool(_tp_cfg.get("require_trend_side_approach", True)),
+                            ).props("dense color=primary")
+                            ui.label("Price must come down to the level from above for a long (up from below for a short): previous close beyond the level, last candle reaching it. Rising into the EMA from below is resistance, not a pullback.").classes("text-xs text-slate-500")
                         with ui.row().classes("w-full flex-wrap gap-4 items-start mt-1"):
                             tp_max_ext_input = ui.number(
                                 label="Max pullback extension (×ATR)",
-                                value=float(_tp_cfg.get("max_pullback_extension_atr") or 2.0),
+                                value=_num_or(_tp_cfg.get("max_pullback_extension_atr"), 0.0),
                                 min=0.0, max=10.0, step=0.5, format="%.1f",
                             ).classes("w-48").props(
                                 "hint='Block when price is more than this × ATR% past the pullback level (0 = disabled)' persistent-hint"
                             )
-                            ui.label("The primary anti-late-entry filter — blocks entries where the pullback has already run too far.").classes("text-xs text-slate-500")
+                            ui.label("Off by default: the touched level is always within the proximity band, so this only checks the other level (EMA vs VWAP). Max ADX for entry handles late entries.").classes("text-xs text-slate-500")
 
                         # ── Stage 5 · Exit Sizing (TP/SL) ───────────────
                         ui.separator().classes("my-2")
@@ -5640,6 +5660,7 @@ def register_pages(app: FastAPI) -> None:
                 tp_analysis_tf_select.value = d["analysis_timeframe"]
                 tp_require_bullish_switch.value = d["require_bullish_candle"]
                 tp_require_completed_pullback_switch.value = d["require_completed_pullback"]
+                tp_require_approach_switch.value = d["require_trend_side_approach"]
                 tp_candle_rejection_pct_input.value = d["candle_rejection_pct"]
                 tp_min_adx_input.value = d["min_adx"]
                 tp_max_adx_entry_input.value = d["max_adx_for_entry"]
@@ -6835,10 +6856,11 @@ def register_pages(app: FastAPI) -> None:
                     "use_adaptive_atr": bool(tp_use_adaptive_atr_switch.value),
                 "require_bullish_candle": bool(tp_require_bullish_switch.value),
                 "require_completed_pullback": bool(tp_require_completed_pullback_switch.value),
+                "require_trend_side_approach": bool(tp_require_approach_switch.value),
                 "candle_rejection_pct": float(tp_candle_rejection_pct_input.value or 25.0),
-                "min_adx": float(tp_min_adx_input.value or 18.0),
-                "max_adx_for_entry": float(tp_max_adx_entry_input.value or 30.0),
-                "max_pullback_extension_atr": float(tp_max_ext_input.value or 2.0),
+                "min_adx": _num_or(tp_min_adx_input.value, 18.0),
+                "max_adx_for_entry": _num_or(tp_max_adx_entry_input.value, 30.0),
+                "max_pullback_extension_atr": _num_or(tp_max_ext_input.value, 0.0),
                 "use_structural_sizing": bool(tp_use_structural_switch.value),
                 "structural_sl_buffer_atr": float(tp_structural_sl_buffer_input.value or 0.15),
                 "atr_min_tp_mult": float(tp_atr_min_tp_input.value or 0.5),

@@ -316,7 +316,11 @@ DEFAULT_TREND_PULLBACK: dict[str, Any] = {
     # allowed to be ~13% past the level and still enter — a parabolic blow-off
     # entry, not a pullback.  1.0 halves that allowance so a genuine
     # continuation-away-from-the-level rejects the entry.
-    "max_pullback_extension_atr": 1.0,
+    # Off by default (2026-12-06 review): entry already requires price within
+    # the proximity band (≤ 0.5 ATR) of a level, so the touched level can never
+    # be > 1 ATR away; the gate only fired when the *other* level (EMA vs VWAP)
+    # was far off.  Late entries are left to ``max_adx_for_entry``.
+    "max_pullback_extension_atr": 0.0,
     "use_atr_sizing": True,
     "use_structural_sizing": True,
     "structural_sl_buffer_atr": 0.15,
@@ -384,6 +388,12 @@ DEFAULT_TREND_PULLBACK: dict[str, Any] = {
     # only wick-touch the EMA but fail to reclaim it (the "fake touch" failure
     # mode where a tight stop is immediately wicked).
     "require_completed_pullback": False,
+    # Trend-side approach (default ON, 2026-12-06 review): price must reach the
+    # level from the trend side — for a long the previous candle closed above
+    # the level and the last candle's low came down to it (mirrored for
+    # shorts).  Without it, price rising *into* the EMA from below in an
+    # uptrend (resistance) counted as a pullback.
+    "require_trend_side_approach": True,
 }
 
 # ── Wick Rejection ──────────────────────────────────────────────────────────
