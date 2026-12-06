@@ -414,7 +414,10 @@ class TrendPullbackStrategy:
                     ]
                     long_completed = any(curr_close > level for level in pullback_levels_for_check)
                     short_completed = any(curr_close < level for level in pullback_levels_for_check)
-                    if (want_long and not long_completed) or (want_short and not short_completed):
+                    # Pass when a wanted direction completed.  With both
+                    # directions wanted (no HTF filter) the old test required
+                    # the close above AND below the level, blocking everything.
+                    if not ((want_long and long_completed) or (want_short and short_completed)):
                         helpers.emit_debug(
                             f"TrendPullback: {symbol} — no signal "
                             f"(pullback touch not completed: close={curr_close:.6g} "
@@ -447,8 +450,15 @@ class TrendPullbackStrategy:
                 return None
             _range = curr_high - curr_low
             # Bullish candle: close > prev close AND lower wick (rejection off level).
-            lower_wick_pct = ((curr_close - curr_low) / _range * 100.0) if _range > 0 else 0.0
-            upper_wick_pct = ((curr_high - curr_close) / _range * 100.0) if _range > 0 else 0.0
+            # The wick runs from the low to the body (min(open, close)), not to
+            # the close: measuring to the close made a full-body candle with no
+            # wick at all read as a 100% "rejection wick" (MR had the same bug).
+            lower_wick_pct = (
+                (min(curr_open, curr_close) - curr_low) / _range * 100.0 if _range > 0 else 0.0
+            )
+            upper_wick_pct = (
+                (curr_high - max(curr_open, curr_close)) / _range * 100.0 if _range > 0 else 0.0
+            )
             candle_long_ok = curr_close > prev_close and lower_wick_pct >= candle_rejection_pct
             candle_short_ok = curr_close < prev_close and upper_wick_pct >= candle_rejection_pct
 

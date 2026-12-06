@@ -2770,7 +2770,7 @@ def _make_pullback_ohlcv(
         "close": pc, "volume": 100.0,
     })
     # Last candle (curr) — defaults to a bullish candle off the level.
-    _open = last_open if last_open is not None else 99.7
+    _open = last_open if last_open is not None else 99.8  # 33% lower wick
     _high = last_high if last_high is not None else 100.2
     _low = last_low if last_low is not None else 99.6
     _close = last_close if last_close is not None else 100.0
@@ -2843,7 +2843,7 @@ class TestTrendPullbackStrategy:
         strategy = TrendPullbackStrategy()
         # Bearish candle: close < prev close, upper wick.
         ohlcv = _make_pullback_ohlcv(
-            prev_close=100.5, last_open=100.3, last_high=100.4,
+            prev_close=100.5, last_open=100.3, last_high=100.5,  # 29% upper wick
             last_low=99.8, last_close=100.0,
         )
         snapshot = _make_tp_snapshot(
