@@ -334,11 +334,14 @@ class SpikeContinuationStrategy:
         atr_pct_value = helpers.extract_float(indicators.get("atr_pct"))
         if max_spike_extension_atr > 0 and current_close is not None and len(ohlcv_compact) >= 2:
             lookback_candles = ohlcv_compact[-(spike_lookback + 1):-1]
-            # volume_rsi_series is aligned 1:1 with ohlcv_compact (both derived
-            # from the same df), so the first lookback candle sits at index
-            # len(ohlcv_compact) - (spike_lookback + 1) in the series (clamped
-            # to 0 to match Python slice clamping on a short window).
-            _series_offset = max(0, len(ohlcv_compact) - (spike_lookback + 1))
+            # Both lists end at the same (latest) candle, but they are NOT the
+            # same length: volume_rsi_series drops the RSI warm-up NaNs and is
+            # capped at 200 values, while ohlcv_compact holds every candle
+            # (live ~200 → 186 RSI values; backtest 1440 → 200).  Indexing the
+            # series with ohlcv positions read past its end, so no origin was
+            # ever found and this gate never ran.  Align from the end instead.
+            _tail_shift = len(volume_rsi_series) - len(ohlcv_compact)
+            _series_offset = max(0, len(ohlcv_compact) - (spike_lookback + 1)) + _tail_shift
             # Find the first candle in the window whose volume-RSI exceeded
             # volume_rsi_min — the candle that started the spike.
             origin_low: float | None = None

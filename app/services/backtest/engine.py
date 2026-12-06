@@ -81,6 +81,33 @@ _AVAILABLE_STRATEGIES: dict[str, Strategy] = {
 }
 
 
+# Gates that read data the backtest never has.  Both degrade to "pass" when
+# the data is absent, so a backtest with them on trades more than live.
+_BACKTEST_DATA_GAPS: tuple[tuple[str, str, str], ...] = (
+    ("mean_reversion", "require_footprint_delta",
+     "footprint data (trade tape) is not available historically; the filter is skipped"),
+    ("spike_continuation", "require_oi_confirmation",
+     "open interest is not available historically; the OI gate always passes. "
+     "Set require_oi_confirmation=False to match what is tested"),
+)
+
+
+def backtest_data_gaps(launcher_config: dict[str, Any] | None) -> list[str]:
+    """Warnings for enabled strategies whose config turns on a gate the
+    backtest has no data for.  Strategies live under
+    ``launcher_config["strategies"]`` (the footprint check used to read
+    ``strategy_config``, where they never are, so it never fired)."""
+    strategies = (launcher_config or {}).get("strategies") or {}
+    out: list[str] = []
+    for name, key, why in _BACKTEST_DATA_GAPS:
+        cfg = strategies.get(name)
+        if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+            continue
+        if bool(merged_config(cfg, name).get(key, False)):
+            out.append(f"Backtest: {name}.{key}=True — {why}. Backtest may show more trades than live.")
+    return out
+
+
 def available_strategy_names() -> list[str]:
     """Return the names of all strategies available for backtesting."""
     return list(_AVAILABLE_STRATEGIES.keys())
@@ -247,18 +274,8 @@ class BacktestEngine:
                     timeframe_to_ms(self._eval_tf) / 1000.0,
                 )
 
-        # Warn if any enabled strategy config requires footprint data — it's
-        # never available in backtest (no historical trade tape), so the filter
-        # is silently skipped. This makes backtests with that flag a lower
-        # bound on filtering (more trades than live).
-        _strat_cfg = self._config.strategy_config or {}
-        _mr = (_strat_cfg.get("strategies") or {}).get("mean_reversion") or {}
-        if bool(_mr.get("require_footprint_delta", False)):
-            logger.warning(
-                "Backtest: mean_reversion.require_footprint_delta=True — "
-                "footprint data is never available historically; the footprint "
-                "filter will be skipped. Backtest may show more trades than live."
-            )
+        for _msg in backtest_data_gaps(self._config.launcher_config):
+            logger.warning(_msg)
 
     # ── Public API ────────────────────────────────────────────────────
 
