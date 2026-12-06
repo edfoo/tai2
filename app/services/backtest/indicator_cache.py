@@ -17,6 +17,13 @@ the same values as recomputing over that prefix.  ``value_area`` and
 step from the sliced frame (inside ``_assemble_indicators``).
 ``_compute_structure`` is likewise cheap and recomputed per step.
 
+``window`` caps each block to the latest ``window`` candles, like live, which
+computes on the latest ``ohlcv_fetch_limit`` candles: the frame, the series
+and ``ohlcv`` are sliced to ``rows[end-window+1 : end+1]``, so the value area,
+session VWAP, swings and the series lists cover the same span as live.  The
+causal series keep their full-history values (converged; live computes them
+on its 200 candles, so only slow seeds such as EMA200 differ).
+
 The cache is only valid for **pure-prefix** windows (``rows[:i+1]``).  The
 finer-LTF loop's synthetic in-progress candle is *not* a prefix of the fetched
 array, so that one block is still computed directly (see
@@ -43,7 +50,8 @@ class IndicatorCache:
         ascending time order (extra columns are ignored).
     """
 
-    def __init__(self, rows: list[list[Any]]) -> None:
+    def __init__(self, rows: list[list[Any]], window: int = 0) -> None:
+        self._window = max(0, int(window or 0))
         normalized = [list(r[:6]) for r in rows if len(r) >= 6]
         self._rows = normalized
         self._ts = [int(float(r[0])) for r in normalized]
@@ -110,8 +118,12 @@ class IndicatorCache:
         return len(self._rows)
 
     def rows_upto(self, end_idx: int) -> list[list[Any]]:
-        """Raw rows for the window ``rows[:end_idx+1]``."""
-        return self._rows[: end_idx + 1]
+        """Raw rows for the block window ending at ``end_idx``."""
+        return self._rows[self._start(end_idx): end_idx + 1]
+
+    def _start(self, end_idx: int) -> int:
+        """First index of the window ending at ``end_idx`` (0 = no cap)."""
+        return max(0, end_idx + 1 - self._window) if self._window else 0
 
     def end_idx_for_ts(self, ts: int) -> int:
         """Index of the last candle with ``ts <= ts`` (``-1`` if none)."""
@@ -122,10 +134,12 @@ class IndicatorCache:
         return self._ts[idx]
 
     def block_at(self, end_idx: int) -> dict[str, Any]:
-        """Indicator block for the window ``rows[:end_idx+1]``.
+        """Indicator block for the window ending at ``end_idx``.
 
-        Byte-for-byte equivalent to
-        ``MarketService._compute_indicators(rows[:end_idx+1])``.
+        Without a ``window``: byte-for-byte equivalent to
+        ``MarketService._compute_indicators(rows[:end_idx+1])``.  With one, the
+        frame, series and ``ohlcv`` cover the latest ``window`` candles (the
+        series keep their full-history values).
         """
         if end_idx < 0 or not self._rows:
             return MarketService._empty_indicators()
@@ -133,18 +147,19 @@ class IndicatorCache:
         if not self._sorted:
             # Unsorted input: positional prefixes are not sorted prefixes, so
             # the precomputed series cannot be sliced.  Recompute exactly.
-            return MarketService._compute_indicators(self._rows[: end_idx + 1])
+            return MarketService._compute_indicators(self._rows[self._start(end_idx): end_idx + 1])
         if self._memo_idx == end_idx and self._memo_block is not None:
             # Return a shallow copy so callers can attach keys (structure,
             # HTF layer) without corrupting the memo.
             return dict(self._memo_block)
-        df = self._df.iloc[: end_idx + 1]
+        start = self._start(end_idx)
+        df = self._df.iloc[start: end_idx + 1]
         series: dict[str, Any] = {}
         for key, value in self._series.items():
             if value is None:
                 series[key] = None
                 continue
-            sliced = value.iloc[: end_idx + 1]
+            sliced = value.iloc[start: end_idx + 1]
             # pandas-ta returns ``None`` (not an all-NaN series) when the
             # window is shorter than the indicator's required length.  A
             # sliced full-array series would instead be all-NaN, so collapse
@@ -154,7 +169,7 @@ class IndicatorCache:
                 na_all = na_all.all()
             series[key] = None if bool(na_all) else sliced
         block = MarketService._assemble_indicators(
-            df, series, ohlcv_compact=self._ohlcv_all[: end_idx + 1]
+            df, series, ohlcv_compact=self._ohlcv_all[start: end_idx + 1]
         )
         self._memo_idx = end_idx
         self._memo_block = block

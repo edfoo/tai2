@@ -68,7 +68,7 @@ uv run pytest
 ```
 - `pytest-xdist` runs with `-n auto` by default (see `pyproject.toml`); the suite takes ~15s.
 - Tests marked `network` hit live services and are skipped by default.
-- All tests must pass (1194 passing, 0 pre-existing failures as of 2026-12-06). Any failure is a regression.
+- All tests must pass (1199 passing, 0 pre-existing failures as of 2026-12-06). Any failure is a regression.
 
 ---
 
@@ -200,6 +200,7 @@ Parity is a core design rule: logic is written **once** and shared, never mirror
 - Screener: `screener.py` (see below).
 - Guardrails: the backtest receives `guardrails_config` separately from `launcher_config` / `strategy_config`, matching the live `runtime_config` split.
 - Candle visibility: a snapshot describes one moment (`as_of_ts`). Tf blocks and HTF layers hold only candles **closed** by then (`ts + bar_ms <= as_of_ts`; OKX `ts` is the bar's *open* time, so `ts <= now` would leak the bar's final values). Backtest moment = close of the step candle (`build`: `ts + ltf_ms`; finer_ltf: `current_ts + eval_ms`). In finer_ltf the in-progress tf bar is aggregated from eval candles as `forming_candle`. Pinned by `tests/test_forming_candle.py`.
+- Indicator window: live computes each block on the latest `ohlcv_fetch_limit` (200) candles per timeframe; the backtest caps each block at `BacktestConfig.indicator_window` (default 200) — value area, swings, series lists and the finer_ltf base block cover the same span. Causal series keep full-history values, so slow seeds (EMA200 = a 200-bar SMA live) still differ.
 - Trade tape: `okx_metrics.fetch_trade_history_records` pages `/market/history-trades` by timestamp (`type=2`; `after` is exclusive, many trades share a millisecond → cursor `oldest + 1`, dedupe by `tradeId`).
 - Backtest history: OKX `/market/candles` only serves the newest 1,440 candles; `HistoricalDataFetcher._fetch_range` continues on `/market/history-candles` for older data. Never page historical ranges on the recent endpoint alone.
 - Live per-timeframe candles live in `_latest_ohlcv_tf[(symbol, bar)]` — pass `cache_key=(symbol, bar)` to `_fetch_ohlcv_bar`.

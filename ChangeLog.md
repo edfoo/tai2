@@ -1,6 +1,12 @@
 # Change Log
 
 ## 2026-12-06
+- **Backtest indicators cover the live window (200 candles), not the whole history.**
+  - Live computes every indicator block on the latest `ohlcv_fetch_limit` (200) candles per timeframe. The backtest used every candle since the run start (200 warmup + everything elapsed, ≈1,700 15m bars by day 16), so the value area (MR `require_price_in_va`, TPB `require_poc_proximity`, VWAP), the swing lists (TPB/LS targets and stops) and the series lists differed from live and drifted through the run. The finer_ltf base block was also recomputed every 1m step on that growing window.
+  - New `BacktestConfig.indicator_window` (default 200; `build_backtest_config(indicator_window=)`; 0 = old behaviour). `IndicatorCache(window=)` slices the frame, series and `ohlcv` to the window (value area / session VWAP / structure recomputed on it); the finer_ltf base block keeps window − 1 closed candles plus the forming one. Causal series keep their full-history values, so EMA200 (live: a 200-bar SMA, pandas-ta seeds with an SMA) still differs.
+  - Results of earlier backtests of every strategy but wick_rejection are not comparable with new ones.
+  - Tests: `tests/test_backtest_indicator_window.py` (4).
+- **trend_pullback: completed-pullback gate checks the touched level.** It accepted a close above either EMA21 or VWAP, so a close above a VWAP far below counted as reclaiming an EMA touch. It now uses the level(s) price pulled back to. Test: `tests/test_trend_pullback_review.py` (+1).
 - **Strategy exits read closed candles; SC extension gate measured to the entry price.**
   - Live MR regime-breakdown (`_check_strategy_regime_exits`) and SC momentum-rollover (`_check_spike_continuation_rollover_exits`) exits read `_last_full_snapshot`, which still holds each timeframe's in-progress candle. Early in a bar its volume is partial, so SC's "volume RSI falling" was true almost every time; the HTF regime moved with the forming 1H candle. Entries and the backtest only see closed candles. Both exits now read `MarketService._closed_exit_block` (closed candles, the strategy's analysis timeframe; cached until a bar closes or new candles arrive). Both options are off by default and in the live config.
   - MR regime exit (live and backtest) read the base `indicators` HTF layer; it now reads the analysis-timeframe block the MR entry gated on, with the merged config (`htf_regime_preference` default).

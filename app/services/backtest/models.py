@@ -188,6 +188,11 @@ class BacktestConfig:
     margin_mode: str = "isolated"
     # Warmup candles to fetch before start_ts (for indicator stabilisation).
     warmup_candles: int = 200
+    # Candles each indicator block is computed over, per timeframe: live
+    # fetches the latest ``ohlcv_fetch_limit`` (200) candles, so the value
+    # area, swing lists and series cover that window, not every candle since
+    # the backtest start.  0 = no cap (the whole history so far).
+    indicator_window: int = 200
     # Whether to disable live execution during the backtest.
     disable_live_execution: bool = True
     # ── Finer-LTF evaluation (replicates live intra-candle behaviour) ──

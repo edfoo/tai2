@@ -116,3 +116,29 @@ def test_ui_number_helper_keeps_zero() -> None:
     assert _num_or(None, 2.0) == 2.0
     assert _num_or("", 2.0) == 2.0
     assert _num_or("1.5", 2.0) == 1.5
+
+
+class TestCompletedPullbackUsesTouchedLevel:
+    """The close must reclaim the level price pulled back to.  A close above a
+    VWAP far below did count as "completed" for an EMA touch."""
+
+    def _run(self, vwap: float) -> tuple[Any, list[str]]:
+        log: list[str] = []
+        helpers = StrategyHelpers(
+            extract_float=lambda v: None if v is None else float(v),
+            emit_debug=log.append, get_last_price=lambda s: 100.1,
+            compute_footprint=lambda s: {},
+        )
+        cfg = {"enabled": True, "analysis_timeframe": None, "htf_regime_preference": "off",
+               "use_vwap_as_level": True, "require_poc_proximity": False,
+               "use_structural_sizing": False, "require_completed_pullback": True,
+               "require_trend_side_approach": False}
+        # Bullish hammer that closes 99.9, just under EMA 100.
+        snap = _snapshot({"open": 99.5, "high": 99.95, "low": 98.9, "close": 99.9})
+        snap["market_data"][SYM]["indicators"]["vwap"] = vwap
+        return TrendPullbackStrategy().evaluate(SYM, snap, cfg, helpers), log
+
+    def test_close_under_the_touched_ema_is_not_completed(self) -> None:
+        signal, log = self._run(vwap=95.0)  # VWAP untouched, far below the close
+        assert signal is None
+        assert any("pullback touch not completed" in line for line in log)

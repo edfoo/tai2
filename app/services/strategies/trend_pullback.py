@@ -421,10 +421,9 @@ class TrendPullbackStrategy:
                     # For longs: close must be above the pullback level.
                     # For shorts: close must be below the pullback level.
                     # Otherwise it's just a wick touch without reclaim.
-                    pullback_levels_for_check = [
-                        l for l in (pullback_ema, vwap_value)
-                        if l is not None and l > 0
-                    ]
+                    # Only the level(s) price actually pulled back to: a close
+                    # above a VWAP far below is not a reclaim of the EMA touch.
+                    pullback_levels_for_check = [l for l in touched_values if l > 0]
                     long_completed = any(curr_close > level for level in pullback_levels_for_check)
                     short_completed = any(curr_close < level for level in pullback_levels_for_check)
                     # Pass when a wanted direction completed.  With both

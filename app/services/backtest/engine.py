@@ -512,6 +512,7 @@ class BacktestEngine:
                     # candles seen so far (never a bar's final values).
                     eval_candles=symbol_eval_candles.get(symbol) if use_finer_ltf else None,
                     eval_timeframe=self._eval_tf if use_finer_ltf else None,
+                    indicator_window=int(getattr(self._config, "indicator_window", 0) or 0),
                 )
 
             # ── Phase 3: Determine backtest window ────────────────────

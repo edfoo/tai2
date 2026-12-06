@@ -59,8 +59,12 @@ class SnapshotBuilder:
         tf_candles: dict[str, list[Candle]] | None = None,
         eval_candles: list[Candle] | None = None,
         eval_timeframe: str | None = None,
+        indicator_window: int = 0,
     ) -> None:
         self._symbol = symbol
+        # Candles per indicator block (live: the latest ``ohlcv_fetch_limit``);
+        # 0 = the whole history so far.
+        self._window = max(0, int(indicator_window or 0))
         self._ltf_candles = ltf_candles
         self._htf_candles = htf_candles or []
         self._ltf_timeframe = ltf_timeframe
@@ -80,14 +84,16 @@ class SnapshotBuilder:
         self._tf_candles: dict[str, list[Candle]] = tf_candles or {}
 
         # Precomputed indicator caches (one per candle array).
-        self._ltf_cache = IndicatorCache([self._candle_to_row(c) for c in ltf_candles])
+        self._ltf_cache = IndicatorCache(
+            [self._candle_to_row(c) for c in ltf_candles], window=self._window
+        )
         self._htf_cache = (
-            IndicatorCache([self._candle_to_row(c) for c in self._htf_candles])
+            IndicatorCache([self._candle_to_row(c) for c in self._htf_candles], window=self._window)
             if self._htf_candles
             else None
         )
         self._tf_caches: dict[str, IndicatorCache] = {
-            tf: IndicatorCache([self._candle_to_row(c) for c in candles])
+            tf: IndicatorCache([self._candle_to_row(c) for c in candles], window=self._window)
             for tf, candles in self._tf_candles.items()
         }
 
@@ -326,7 +332,10 @@ class SnapshotBuilder:
         """
         moment_ts = current_ts + self._eval_ms
         # ── LTF indicators (closed window + incomplete last candle) ───
-        ltf_raw = [self._candle_to_row(c) for c in closed_ltf_window]
+        # Live computes on its latest ``window`` candles, the forming one
+        # included: keep window − 1 closed candles plus the incomplete one.
+        closed = closed_ltf_window[-(self._window - 1):] if self._window > 1 else closed_ltf_window
+        ltf_raw = [self._candle_to_row(c) for c in closed]
         ltf_raw.append(self._candle_to_row(incomplete_candle))
         indicators = MarketService._compute_indicators(ltf_raw)
         indicators["structure"] = MarketService._compute_structure(ltf_raw)
