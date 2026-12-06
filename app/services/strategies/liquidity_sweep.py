@@ -62,7 +62,7 @@ class LiquiditySweepStrategy:
       - ``reclaim_ratio`` (float, default 0.5): close must reclaim at least
         this fraction of the candle range back inside the range.
         0.5 = close in the upper 50% of the candle (for longs).
-      - ``require_htf_trend`` (bool, default True): only take longs in HTF
+      - ``require_htf_trend`` (bool, default False): only take longs in HTF
         uptrends, shorts in downtrends.  Auto-disabled when no HTF data.
       - ``require_volume_spike`` (bool, default True): swept candle volume
         must exceed the recent average by ``volume_spike_ratio``.
@@ -164,7 +164,7 @@ class LiquiditySweepStrategy:
         reclaim_ratio = helpers.extract_float(cfg.get("reclaim_ratio"))
         if reclaim_ratio is None:
             reclaim_ratio = 0.5
-        require_htf_trend = bool(cfg.get("require_htf_trend", True))
+        require_htf_trend = bool(cfg.get("require_htf_trend", False))
         require_volume_spike = bool(cfg.get("require_volume_spike", True))
         volume_spike_ratio = helpers.extract_float(cfg.get("volume_spike_ratio"))
         if volume_spike_ratio is None:

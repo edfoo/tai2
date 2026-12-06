@@ -180,7 +180,11 @@ DEFAULT_LIQUIDITY_SWEEP: dict[str, Any] = {
     # rather than a trailing 20-bar min/max.  Falls back to min/max when too
     # few pivots are available.
     "pivot_bars": 3,
-    "require_htf_trend": True,
+    # Off (2026-12-06 review): the HTF regime gate already requires a ranging
+    # HTF (htf_regime_preference "chop"), and in a range the EMA50/EMA200 order
+    # is mostly left over from the previous trend, so it halved the setups
+    # without a thesis behind it.
+    "require_htf_trend": False,
     "require_volume_spike": True,
     "volume_spike_ratio": 1.5,
     "volume_lookback": 10,

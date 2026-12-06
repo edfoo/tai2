@@ -53,3 +53,14 @@ def test_bandwidth_percentile_ranks_against_the_same_stdev_as_bbands() -> None:
 def test_book_imbalance_gate_warns_in_backtest() -> None:
     cfg = {"strategies": {"liquidity_sweep": {"enabled": True, "require_book_imbalance": True}}}
     assert any("require_book_imbalance" in m for m in backtest_data_gaps(cfg))
+
+
+def test_ema_trend_requirement_off_by_default() -> None:
+    from app.services.strategies.defaults import strategy_defaults
+
+    assert strategy_defaults("liquidity_sweep")["require_htf_trend"] is False
+
+
+def test_vwap_funding_gate_warns_in_backtest() -> None:
+    cfg = {"strategies": {"vwap_reversion": {"enabled": True, "require_no_funding_bias": True}}}
+    assert any("require_no_funding_bias" in m for m in backtest_data_gaps(cfg))

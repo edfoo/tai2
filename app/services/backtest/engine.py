@@ -91,6 +91,8 @@ _BACKTEST_DATA_GAPS: tuple[tuple[str, str, str], ...] = (
      "Set require_oi_confirmation=False to match what is tested"),
     ("liquidity_sweep", "require_book_imbalance",
      "order-book snapshots are not available historically; the imbalance gate always passes"),
+    ("vwap_reversion", "require_no_funding_bias",
+     "backtest snapshots carry no funding rate (it is only used for costs); the funding gate always passes"),
 )
 
 

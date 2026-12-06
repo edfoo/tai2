@@ -4089,7 +4089,7 @@ def register_pages(app: FastAPI) -> None:
                         with ui.row().classes("w-full flex-wrap gap-4 items-center mt-1"):
                             ls_require_htf_switch = ui.switch(
                                 "Require HTF trend alignment",
-                                value=bool(_ls_cfg.get("require_htf_trend", True)),
+                                value=bool(_ls_cfg.get("require_htf_trend", False)),
                             ).props("dense color=primary")
                             ui.label("HTF EMA50 > EMA200 for BUY / EMA50 < EMA200 for SELL (auto-disabled when no HTF data).").classes("text-xs text-slate-500")
 
