@@ -683,17 +683,23 @@ class BacktestEngine:
                     signal = strategy.evaluate(symbol, snapshot, strat_cfg, self._helpers)
                     if signal is None:
                         continue
+                    logger.debug(
+                        "[backtest] signal %s %s %s tp=%s sl=%s",
+                        strategy.name, symbol, signal.direction, signal.tp_pct, signal.sl_pct,
+                    )
                     # Resolve TP/SL and direction-flip from signal (shared with live).
                     resolved = self._compute_tp_sl(
                         signal, candle.close, self._config.launcher_config,
                         snapshot=snapshot, strat_cfg=strat_cfg,
                     )
                     if resolved.sizing_failed:
+                        logger.debug("[backtest] dropped %s %s: TP/SL sizing failed", strategy.name, symbol)
                         continue
                     if not _passes_protection_guard(
                         resolved=resolved,
                         guardrails_config=self._guardrails_config,
                     ):
+                        logger.debug("[backtest] dropped %s %s: protection guard", strategy.name, symbol)
                         continue
                     if not _passes_reward_risk_guard(
                         action=resolved.action,
@@ -704,6 +710,10 @@ class BacktestEngine:
                         strategy_config=strat_cfg,
                         skip_guard=resolved.skip_rr_guard,
                     ):
+                        logger.debug(
+                            "[backtest] dropped %s %s: reward/risk guard (tp=%s sl=%s entry=%s)",
+                            strategy.name, symbol, resolved.tp_price, resolved.sl_price, candle.close,
+                        )
                         continue
                     direction = "long" if resolved.action == "BUY" else "short"
                     entry = dict(
@@ -723,7 +733,11 @@ class BacktestEngine:
                         # Ranked and capped across the step's symbols, as live.
                         wr_pending.append((entry, signal.rank_score, strat_cfg))
                         continue
-                    self._simulator.open_position(**entry)
+                    if self._simulator.open_position(**entry) is None:
+                        logger.debug(
+                            "[backtest] dropped %s %s: simulator refused the entry "
+                            "(daily-loss lock, no free margin or size 0)", strategy.name, symbol,
+                        )
 
             self._open_ranked_wick_rejection(wr_pending)
 
@@ -910,17 +924,23 @@ class BacktestEngine:
                         signal = strategy.evaluate(symbol, snapshot, strat_cfg, self._helpers)
                     if signal is None:
                         continue
+                    logger.debug(
+                        "[backtest] signal %s %s %s tp=%s sl=%s",
+                        strategy.name, symbol, signal.direction, signal.tp_pct, signal.sl_pct,
+                    )
                     # Resolve TP/SL and direction-flip from signal (shared with live).
                     resolved = self._compute_tp_sl(
                         signal, eval_candle.close, self._config.launcher_config,
                         snapshot=snapshot, strat_cfg=strat_cfg,
                     )
                     if resolved.sizing_failed:
+                        logger.debug("[backtest] dropped %s %s: TP/SL sizing failed", strategy.name, symbol)
                         continue
                     if not _passes_protection_guard(
                         resolved=resolved,
                         guardrails_config=self._guardrails_config,
                     ):
+                        logger.debug("[backtest] dropped %s %s: protection guard", strategy.name, symbol)
                         continue
                     if not _passes_reward_risk_guard(
                         action=resolved.action,
@@ -931,6 +951,10 @@ class BacktestEngine:
                         strategy_config=strat_cfg,
                         skip_guard=resolved.skip_rr_guard,
                     ):
+                        logger.debug(
+                            "[backtest] dropped %s %s: reward/risk guard (tp=%s sl=%s entry=%s)",
+                            strategy.name, symbol, resolved.tp_price, resolved.sl_price, eval_candle.close,
+                        )
                         continue
                     direction = "long" if resolved.action == "BUY" else "short"
                     entry = dict(
@@ -950,7 +974,11 @@ class BacktestEngine:
                         # Ranked and capped across the step's symbols, as live.
                         wr_pending.append((entry, signal.rank_score, strat_cfg))
                         continue
-                    self._simulator.open_position(**entry)
+                    if self._simulator.open_position(**entry) is None:
+                        logger.debug(
+                            "[backtest] dropped %s %s: simulator refused the entry "
+                            "(daily-loss lock, no free margin or size 0)", strategy.name, symbol,
+                        )
 
             self._open_ranked_wick_rejection(wr_pending)
 

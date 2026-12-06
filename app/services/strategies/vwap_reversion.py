@@ -115,7 +115,11 @@ class VWAPReversionStrategy:
         htf_pref = cfg.get("htf_regime_preference", "chop")
 
         if not htf_regime_allows(adx_htf, chop_htf, htf_pref):
-            return None  # Avoid fading VWAP on strong trend days
+            helpers.emit_debug(
+                f"VWAPReversion: {symbol} — no signal (HTF regime: want {htf_pref}, "
+                f"ADX_htf={adx_htf}, chop_htf={chop_htf})"
+            )
+            return None
 
         # ── Config ────────────────────────────────────────────────────
         vwap_min_distance_atr = helpers.extract_float(cfg.get("vwap_min_distance_atr"))

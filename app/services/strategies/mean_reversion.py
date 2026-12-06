@@ -283,6 +283,10 @@ class MeanReversionStrategy:
 
         if not htf_regime_allows(adx_htf, chop_htf, htf_pref):
             # Market is trending → disable mean-reversion entry prematurely.
+            helpers.emit_debug(
+                f"MeanReversion: {symbol} — no signal (HTF regime: want {htf_pref}, "
+                f"ADX_htf={adx_htf}, chop_htf={chop_htf})"
+            )
             return None
 
         rsi = helpers.extract_float(indicators.get("rsi"))
@@ -742,6 +746,14 @@ class MeanReversionStrategy:
             )
         if require_candle_rejection:
             parts.append(f"candle_rej={'ok' if (candle_rejection_long_ok or candle_rejection_short_ok) else 'blocked'}")
+        if require_regime:
+            parts.append(
+                f"regime=BW_pct {bw_percentile:.0f} ({'ok' if regime_ok else 'blocked'}, "
+                f"max {max_bb_bandwidth_percentile:.0f})"
+                if bw_percentile is not None else "regime=skipped"
+            )
+        if not atr_ok:
+            parts.append("ATR%=blocked")
         if require_vwap_reversion:
             if vwap_value is not None and bb_last_price is not None:
                 _vwap_dist = abs(bb_last_price - vwap_value) / vwap_value * 100.0 if vwap_value > 0 else 0.0

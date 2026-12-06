@@ -127,6 +127,10 @@ class SpikeContinuationStrategy:
         # Spike continuation wants *trending* conditions. Only block on a
         # definitive non-trending signal; neutral (no HTF data) passes.
         if not htf_regime_allows(adx_htf, chop_htf, htf_pref):
+            helpers.emit_debug(
+                f"SpikeContinuation: {symbol} — no signal (HTF regime: want {htf_pref}, "
+                f"ADX_htf={adx_htf}, chop_htf={chop_htf})"
+            )
             return None
 
         volume_rsi_min = helpers.extract_float(cfg.get("volume_rsi_min"))

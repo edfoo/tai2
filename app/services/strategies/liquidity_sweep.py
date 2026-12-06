@@ -144,6 +144,10 @@ class LiquiditySweepStrategy:
 
         if not htf_regime_allows(adx_htf, chop_htf, htf_pref):
             # In a trending environment sweeps often become breakouts.
+            helpers.emit_debug(
+                f"LiquiditySweep: {symbol} — no signal (HTF regime: want {htf_pref}, "
+                f"ADX_htf={adx_htf}, chop_htf={chop_htf})"
+            )
             return None
 
         # ── Config ────────────────────────────────────────────────────
