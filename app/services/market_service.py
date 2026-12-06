@@ -524,6 +524,9 @@ class MarketService:
         self._trade_mgmt_trailing_updating: set[str] = set()
         self._trade_mgmt_regime_closing: set[str] = set()
         self._trade_mgmt_rollover_closing: set[str] = set()
+        # (symbol, strategy) -> (cache key, closed-candle block) for the
+        # strategy exits (_closed_exit_block).
+        self._closed_exit_block_cache: dict[tuple[str, str], tuple[tuple, dict[str, Any]]] = {}
         self._reentry_cooldown_until: dict[str, float] = {}
         # Debounce state: consecutive polls where the whole positions list was
         # empty (transient OKX API/WS hiccup) — used to avoid wiping all
@@ -3264,6 +3267,42 @@ class MarketService:
         finally:
             self._trade_mgmt_time_closing.discard(symbol_key)
 
+    def _closed_exit_block(
+        self, snapshot: dict[str, Any], symbol: str, strategy: str, cfg: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Closed-candle indicator block a strategy exit reads (entry parity).
+
+        ``cfg`` is the strategy's merged config.  The full snapshot still holds
+        each timeframe's in-progress candle (partial volume, moving close),
+        which the entries never see (``_build_closed_candle_snapshot``) and
+        the backtest never sees either.  The rebuild runs pandas-ta, so the
+        block is cached until a bar closes or new candles arrive.
+        """
+        tf = str(cfg.get("analysis_timeframe") or self._ohlc_bar)
+        sym_data = (snapshot.get("market_data") or {}).get(symbol) or {}
+        base_rows = (sym_data.get("indicators") or {}).get("ohlcv") or []
+        tf_rows = self._latest_ohlcv_tf.get((symbol, tf)) or []
+
+        def _tail(rows: list) -> tuple:
+            last = rows[-1] if rows else None
+            return (len(rows), last.get("ts") if isinstance(last, dict) else None)
+
+        try:
+            bar_idx = int(time.time() * 1000.0 // timeframe_to_ms(tf))
+        except Exception:  # pragma: no cover - defensive
+            bar_idx = 0
+        key = (tf, _tail(base_rows), _tail(tf_rows), bar_idx)
+        cached = self._closed_exit_block_cache.get((symbol, strategy))
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        closed = self._build_closed_candle_snapshot(
+            snapshot, symbol,
+            ensure_timeframes=(tf,) if cfg.get("analysis_timeframe") else (),
+        )
+        block = resolve_analysis_block((closed.get("market_data") or {}).get(symbol) or {}, cfg)
+        self._closed_exit_block_cache[(symbol, strategy)] = (key, block)
+        return block
+
     async def _check_strategy_regime_exits(self) -> None:
         """Flatten open Mean-Reversion positions when the HTF regime breaks down.
 
@@ -3285,6 +3324,7 @@ class MarketService:
         mr_cfg = strategies_cfg.get("mean_reversion") or {}
         if not bool(mr_cfg.get("exit_on_regime_breakdown", False)):
             return
+        mr_merged = merged_config(mr_cfg, "mean_reversion")
         snapshot = self._last_full_snapshot
         if not snapshot:
             return
@@ -3294,7 +3334,7 @@ class MarketService:
 
         from app.services.indicator_service import htf_regime_allows  # local import to avoid circulars
 
-        htf_pref = str(mr_cfg.get("htf_regime_preference", "chop"))
+        htf_pref = str(mr_merged.get("htf_regime_preference", "chop"))
         # Only meaningful when the strategy gates on a chop HTF.
         if htf_pref != "chop":
             return
@@ -3317,10 +3357,9 @@ class MarketService:
             if symbol in self._trade_mgmt_time_closing or symbol in self._trade_mgmt_regime_closing:
                 continue
 
-            # Read the HTF regime from the snapshot's per-symbol indicators.
-            market_data: dict[str, Any] = snapshot.get("market_data") or {}
-            sym_data = market_data.get(symbol) or {}
-            indicators = sym_data.get("indicators") or {}
+            # Read the HTF regime from the block the MR entry gated on
+            # (analysis timeframe, closed candles only — entry/backtest parity).
+            indicators = self._closed_exit_block(snapshot, symbol, "mean_reversion", mr_merged)
             adx_htf = self._extract_float(indicators.get("adx_htf"))
             chop_htf = self._extract_float(indicators.get("choppiness_htf"))
             if not htf_regime_allows(adx_htf, chop_htf, htf_pref):
@@ -3435,8 +3474,6 @@ class MarketService:
         if not positions:
             return
 
-        market_data: dict[str, Any] = snapshot.get("market_data") or {}
-
         for pos in positions:
             if not isinstance(pos, dict):
                 continue
@@ -3478,8 +3515,11 @@ class MarketService:
             # Read volume-RSI and RSI series from the SAME indicator block the
             # SC entry logic uses (resolve_analysis_block), so a non-default
             # analysis_timeframe does not mix bars between entry and exit.
-            sym_data = market_data.get(symbol) or {}
-            indicators = resolve_analysis_block(sym_data, merged_config(sc_cfg, "spike_continuation"))
+            # Closed candles only: the forming bar's partial volume would read
+            # as "volume fading" early in every bar (backtest parity).
+            indicators = self._closed_exit_block(
+                snapshot, symbol, "spike_continuation", merged_config(sc_cfg, "spike_continuation")
+            )
             vrsi_series = indicators.get("volume_rsi_series") or []
             rsi_series = indicators.get("rsi_series") or []
 

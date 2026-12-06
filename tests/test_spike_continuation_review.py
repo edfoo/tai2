@@ -70,6 +70,28 @@ def test_gate_off_lets_it_through() -> None:
     assert signal is not None
 
 
+def test_extension_is_measured_to_the_entry_price() -> None:
+    """The signal candle closed 2.5 ATR from the origin, but price has since run
+    to 4.5 ATR (the BB breakout reads the current price, so SC can fire well
+    after the candle closed).  The cap applies to where the entry happens."""
+    log: list[str] = []
+    helpers = StrategyHelpers(
+        extract_float=lambda v: None if v is None else float(v),
+        emit_debug=log.append, get_last_price=lambda s: 104.5,
+        compute_footprint=lambda s: {},
+    )
+    strat = SpikeContinuationStrategy()
+    assert strat.evaluate(SYM, _snapshot(102.5), _cfg(max_spike_extension_atr=3.0), helpers) is None
+    assert any("spike_ext=4.50ATR" in line for line in log)
+    # Same closed candle, price still near its close → allowed.
+    helpers_near = StrategyHelpers(
+        extract_float=lambda v: None if v is None else float(v),
+        emit_debug=log.append, get_last_price=lambda s: 104.1,
+        compute_footprint=lambda s: {},
+    )
+    assert strat.evaluate(SYM, _snapshot(102.5), _cfg(max_spike_extension_atr=5.0), helpers_near) is not None
+
+
 class TestBacktestDataGapWarnings:
     """The backtest has no OI or footprint history; it says so when a config
     relies on them (the footprint warning read the wrong config section)."""

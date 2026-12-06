@@ -1,6 +1,11 @@
 # Change Log
 
 ## 2026-12-06
+- **Strategy exits read closed candles; SC extension gate measured to the entry price.**
+  - Live MR regime-breakdown (`_check_strategy_regime_exits`) and SC momentum-rollover (`_check_spike_continuation_rollover_exits`) exits read `_last_full_snapshot`, which still holds each timeframe's in-progress candle. Early in a bar its volume is partial, so SC's "volume RSI falling" was true almost every time; the HTF regime moved with the forming 1H candle. Entries and the backtest only see closed candles. Both exits now read `MarketService._closed_exit_block` (closed candles, the strategy's analysis timeframe; cached until a bar closes or new candles arrive). Both options are off by default and in the live config.
+  - MR regime exit (live and backtest) read the base `indicators` HTF layer; it now reads the analysis-timeframe block the MR entry gated on, with the merged config (`htf_regime_preference` default).
+  - spike_continuation `max_spike_extension_atr` measured from the closed signal candle's close. The BB breakout reads the current price, so SC can fire up to a bar after the candle closed, by which time price may have run further; the extension is now measured to the current (entry) price.
+  - Tests: `tests/test_strategy_exit_closed_candles.py` (5), `tests/test_spike_continuation_review.py` (+1); the SC sell fixture in `test_strategies.py` had its price 9% past the signal candle's close and now sits next to it.
 - **Backtest trade management now matches live (time stop, 1R after breakeven, trailing ATR).** Three simulator bugs affected every backtest of a strategy on the global trade management (all but wick_rejection):
   - The time stop counted step candles (`time_stop_candles`). With 1m `finer_ltf` steps, the live setting of 5 closed underwater trades after 5 minutes; live waits `time_stop_seconds` (1800s) and ignores the candle count. The simulator now uses the hold time (`candle.ts − entry_ts`) against `time_stop_seconds`.
   - 1R was recomputed from the current SL. Once breakeven moved the SL to entry, R was unknown, so partial TP and trailing never fired after breakeven. The entry risk is now kept on `SimPosition.initial_risk_pct`, as live keeps `risk_pct` in the trade-management state.

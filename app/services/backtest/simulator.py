@@ -1243,10 +1243,9 @@ class Simulator:
             if not snapshot:
                 continue
             sym_data = (snapshot.get("market_data") or {}).get(position.symbol) or {}
-            indicators = sym_data.get("indicators") or {}
 
             if position.strategy_name == "mean_reversion":
-                if self._regime_breakdown_exit(position, candle, indicators, strategies_cfg):
+                if self._regime_breakdown_exit(position, candle, sym_data, strategies_cfg):
                     continue
             elif position.strategy_name == "spike_continuation":
                 if self._momentum_rollover_exit(position, candle, sym_data, strategies_cfg):
@@ -1256,16 +1255,19 @@ class Simulator:
         self,
         position: SimPosition,
         candle: Candle,
-        indicators: dict[str, Any],
+        sym_data: dict[str, Any],
         strategies_cfg: dict[str, Any],
     ) -> bool:
         """Flatten an underwater mean-reversion position on HTF chop→trend flip."""
         mr_cfg = strategies_cfg.get("mean_reversion") or {}
         if not bool(mr_cfg.get("exit_on_regime_breakdown", False)):
             return False
-        htf_pref = str(mr_cfg.get("htf_regime_preference", "chop"))
+        mr_merged = merged_config(mr_cfg, "mean_reversion")
+        htf_pref = str(mr_merged.get("htf_regime_preference", "chop"))
         if htf_pref != "chop":
             return False
+        # The HTF layer of the block the MR entry gated on (analysis timeframe).
+        indicators = resolve_analysis_block(sym_data, mr_merged)
 
         adx_htf = _to_float(indicators.get("adx_htf"))
         chop_htf = _to_float(indicators.get("choppiness_htf"))

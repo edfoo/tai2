@@ -1691,10 +1691,11 @@ class TestSpikeContinuationStrategy:
     def test_sell_signal_when_all_filters_pass(self) -> None:
         """A strong accelerating bearish spike should fire a sell."""
         strategy = SpikeContinuationStrategy()
-        helpers = _make_helpers(last_price=94.0)
+        helpers = _make_helpers(last_price=103.4)
         # Bearish spike: price below BB lower, RSI in sell zone (25-45)
-        # Volume-expansion origin high is the 4th candle (106.0); current close
-        # 103.5 → (106-103.5)/106 ≈ 2.36% ≈ 1.18 ATR at atr_pct=2.0 → allowed.
+        # Volume-expansion origin high is the 4th candle (106.0); entry price
+        # 103.4 → (106-103.4)/106 ≈ 2.45% ≈ 1.23 ATR at atr_pct=2.0 → allowed
+        # (the extension is measured to the entry price, not the candle close).
         ohlcv = [
             {"open": 107.0, "high": 107.2, "low": 106.8, "close": 106.8, "volume": 100.0},
             {"open": 106.8, "high": 107.0, "low": 106.0, "close": 106.2, "volume": 120.0},
@@ -1705,10 +1706,10 @@ class TestSpikeContinuationStrategy:
         ]
         snapshot = _make_spike_snapshot(
             rsi=35.0,  # in sell zone (100-75=25 to 100-55=45)
-            bb_lower=95.0,
-            bb_upper=105.0,
-            bb_middle=100.0,
-            last_price=94.0,  # below BB lower
+            bb_lower=104.0,
+            bb_upper=108.0,
+            bb_middle=106.0,
+            last_price=103.4,  # below BB lower
             volume_rsi_series=[35.0, 40.0, 45.0, 80.0, 82.0],
             ohlcv=ohlcv,
         )

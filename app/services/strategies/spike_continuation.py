@@ -336,7 +336,12 @@ class SpikeContinuationStrategy:
         spike_origin_buy_ts: int | None = None
         spike_origin_sell_ts: int | None = None
         atr_pct_value = helpers.extract_float(indicators.get("atr_pct"))
-        if max_spike_extension_atr > 0 and current_close is not None and len(ohlcv_compact) >= 2:
+        # Measure to the price the entry happens at, not the closed candle's
+        # close: the BB breakout reads the current price, so SC can fire up to
+        # a bar after the signal candle closed, by which time price may have
+        # run well past that close.
+        ext_price = bb_last_price if bb_last_price is not None else current_close
+        if max_spike_extension_atr > 0 and ext_price is not None and len(ohlcv_compact) >= 2:
             lookback_candles = ohlcv_compact[-(spike_lookback + 1):-1]
             # Both lists end at the same (latest) candle, but they are NOT the
             # same length: volume_rsi_series drops the RSI warm-up NaNs and is
@@ -381,7 +386,7 @@ class SpikeContinuationStrategy:
             if origin_low is not None and origin_low > 0:
                 spike_origin_buy_ts = int(origin_low_ts) if origin_low_ts is not None else None
                 if _atr_price is not None:
-                    spike_extension_buy = (current_close - origin_low) / (origin_low * _atr_price)
+                    spike_extension_buy = (ext_price - origin_low) / (origin_low * _atr_price)
                     spike_extension_ok_buy = spike_extension_buy <= max_spike_extension_atr
                 else:
                     # No ATR% available → cannot normalise → treat as not confirmed.
@@ -389,7 +394,7 @@ class SpikeContinuationStrategy:
             if origin_high is not None and origin_high > 0:
                 spike_origin_sell_ts = int(origin_high_ts) if origin_high_ts is not None else None
                 if _atr_price is not None:
-                    spike_extension_sell = (origin_high - current_close) / (origin_high * _atr_price)
+                    spike_extension_sell = (origin_high - ext_price) / (origin_high * _atr_price)
                     spike_extension_ok_sell = spike_extension_sell <= max_spike_extension_atr
                 else:
                     spike_extension_ok_sell = False
