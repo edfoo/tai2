@@ -89,6 +89,8 @@ _BACKTEST_DATA_GAPS: tuple[tuple[str, str, str], ...] = (
     ("spike_continuation", "require_oi_confirmation",
      "open interest is not available historically; the OI gate always passes. "
      "Set require_oi_confirmation=False to match what is tested"),
+    ("liquidity_sweep", "require_book_imbalance",
+     "order-book snapshots are not available historically; the imbalance gate always passes"),
 )
 
 

@@ -75,7 +75,11 @@ def compute_bb_bandwidth_percentile(
         _mean = sum(chunk) / window
         if _mean <= 0:
             continue
-        _var = sum((x - _mean) ** 2 for x in chunk) / window
+        # Sample variance (ddof=1), as pandas-ta's bbands uses for the
+        # current bandwidth this is ranked against.  The population variance
+        # (ddof=0) made every historical value ~2.6% narrower, so the current
+        # bar ranked ~4 percentile points too high on average (up to ~18).
+        _var = sum((x - _mean) ** 2 for x in chunk) / (window - 1)
         _std = _var ** 0.5
         _bw = (4.0 * _std / _mean) * 100.0  # 2-std upper+lower / middle * 100
         bandwidths.append(_bw)
@@ -127,11 +131,15 @@ def fractal_swings(
 
     # Exclude the last candle: it is the forming/current sweep candle.
     body = candles[:-1]
-    for i in range(1, len(body) - 1):
+    # A pivot needs the full ``n`` candles on BOTH sides.  The window used to be
+    # truncated at the edges, so the candle just before the sweep candle (one
+    # confirming candle to its right) or the first candles of the window counted
+    # as pivots — unconfirmed lows/highs, not visible structure.
+    for i in range(max(1, n), len(body) - max(1, n)):
         lo = body[i].get("low") if isinstance(body[i], dict) else None
         hi = body[i].get("high") if isinstance(body[i], dict) else None
         # Neighbours on both sides, excluding the pivot candle itself.
-        lo_idx = list(range(max(0, i - n), i)) + list(range(i + 1, min(len(body), i + n + 1)))
+        lo_idx = list(range(i - n, i)) + list(range(i + 1, i + n + 1))
         if lo is not None:
             window_lows = [
                 body[j].get("low") if isinstance(body[j], dict) else None
