@@ -2575,17 +2575,37 @@ class TestVWAPReversionStrategy:
         """The distance gate must read the previous closed candle's close, so a
         live ticker far from the last close cannot arm-bandit the entry."""
         strategy = VWAPReversionStrategy()
-        # Last closed close = 95 (extended 5 ATR from VWAP=100 at ATR%=2%).
-        # The live ticker is at 100.1 — near VWAP — which the OLD live-based
-        # gate would have used (0.05 ATR → no signal). With F2 the gate still
-        # fires because it reads the closed close.
+        # Last closed close = 95 (extended 2.5 ATR from VWAP=100 at ATR%=2%).
+        # The live ticker is at 98 — 1 ATR — which the OLD live-based gate
+        # would have used (→ no signal). With F2 the gate still fires because
+        # it reads the closed close; 98 is still below VWAP, so the setup holds.
+        snapshot = _make_vr_snapshot(
+            vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(95.0), last_price=98.0,
+        )
+        config = _vr_bare(vwap_min_distance_atr=2.0, require_closeback=False)
+        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=98.0))
+        assert signal is not None
+        assert signal.direction == "buy"
+
+    def test_no_entry_once_price_has_reverted_past_vwap(self) -> None:
+        """The closed candle says long, but the live price is already above
+        VWAP: the target is behind price, so there is no trade left."""
+        strategy = VWAPReversionStrategy()
         snapshot = _make_vr_snapshot(
             vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(95.0), last_price=100.1,
         )
         config = _vr_bare(vwap_min_distance_atr=2.0, require_closeback=False)
-        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=100.1))
-        assert signal is not None
-        assert signal.direction == "buy"
+        assert strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=100.1)) is None
+
+    def test_no_entry_once_price_ran_past_the_signal_candle(self) -> None:
+        """Live price below the signal candle's low: the stop would be above
+        price, the extension is still running."""
+        strategy = VWAPReversionStrategy()
+        snapshot = _make_vr_snapshot(
+            vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(95.0), last_price=94.5,
+        )
+        config = _vr_bare(vwap_min_distance_atr=2.0, require_closeback=False)
+        assert strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=94.5)) is None
 
     def test_live_ticker_whipsaw_cannot_flip_gate(self) -> None:
         """A live print far the other side of VWAP must not trigger a fade that
@@ -2593,11 +2613,18 @@ class TestVWAPReversionStrategy:
         strategy = VWAPReversionStrategy()
         # Closed close = 105 above VWAP → distance +5 → 2.5 ATR (short setup).
         # Live ticker at 95 would have looked like a long fade under the old code.
+        # A short is only taken while price is still above VWAP: a live print
+        # at 95 (below VWAP) gives no trade at all, never a long.
         snapshot = _make_vr_snapshot(
             vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(105.0), last_price=95.0,
         )
         config = _vr_bare(vwap_min_distance_atr=2.0, require_closeback=False)
-        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=95.0))
+        assert strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=95.0)) is None
+        # Live at 101 (0.5 ATR, still above VWAP): the closed-close gate fires.
+        snapshot = _make_vr_snapshot(
+            vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(105.0), last_price=101.0,
+        )
+        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=101.0))
         assert signal is not None
         assert signal.direction == "sell"
 

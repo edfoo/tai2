@@ -470,6 +470,26 @@ class VWAPReversionStrategy:
         if side is None:
             return None
 
+        # ── Setup still intact at entry ──────────────────────────────
+        # The gates read the last closed candle; the entry can come later in
+        # the next bar.  By then price may already have reverted past VWAP
+        # (the target is behind it) or run past the signal candle's extreme
+        # (the stop is behind it).  Either way there is no trade left.
+        _sig = gate_ohlcv[-1] if gate_ohlcv and isinstance(gate_ohlcv[-1], dict) else {}
+        _sig_low = helpers.extract_float(_sig.get("low"))
+        _sig_high = helpers.extract_float(_sig.get("high"))
+        if side == "long":
+            _intact = entry_price < vwap_value and (_sig_low is None or entry_price > _sig_low)
+        else:
+            _intact = entry_price > vwap_value and (_sig_high is None or entry_price < _sig_high)
+        if not _intact:
+            helpers.emit_debug(
+                f"VWAPReversion: {symbol} — no signal (setup gone at entry: {side} "
+                f"price={entry_price:.6g}, VWAP={vwap_value:.6g}, "
+                f"signal candle low/high={_sig_low}/{_sig_high})"
+            )
+            return None
+
         market_data: dict[str, Any] = snapshot.get("market_data") or {}
         sym_data = market_data.get(symbol) or {}
         indicators = resolve_analysis_block(sym_data, cfg)
