@@ -117,6 +117,85 @@ def _num_or(value: Any, default: float) -> float:
         return float(default)
 
 
+# Launcher strategies that can override the global trade management on the
+# STRATEGY page (wick_rejection owns its exits and has its own settings).
+STRATEGY_TM_EDITORS: tuple[tuple[str, str], ...] = (
+    ("mean_reversion", "Mean Reversion"),
+    ("spike_continuation", "Spike Continuation"),
+    ("trend_pullback", "Trend Pullback"),
+    ("liquidity_sweep", "Liquidity Sweep"),
+    ("vwap_reversion", "VWAP Reversion"),
+)
+
+# (key, kind, label, default, min, max, step, format) for the per-strategy
+# editor.  Keys not listed here (trailing floor/step, far TP, …) always come
+# from the global block.
+_STRATEGY_TM_FIELDS: tuple[tuple[str, str, str, Any, float, float, float, str], ...] = (
+    ("enabled", "bool", "Trade management on", True, 0, 0, 0, ""),
+    ("breakeven_enabled", "bool", "Breakeven", True, 0, 0, 0, ""),
+    ("breakeven_at_r", "num", "Breakeven at R", 0.7, 0.1, 5.0, 0.1, "%.1f"),
+    ("partial_tp_enabled", "bool", "Partial TP", True, 0, 0, 0, ""),
+    ("partial_tp_at_r", "num", "Partial at R", 0.8, 0.1, 5.0, 0.1, "%.1f"),
+    ("partial_tp_fraction", "num", "Partial fraction", 0.5, 0.05, 0.95, 0.05, "%.2f"),
+    ("trailing_enabled", "bool", "Trailing", True, 0, 0, 0, ""),
+    ("trailing_activate_r", "num", "Trail from R", 0.8, 0.1, 10.0, 0.1, "%.1f"),
+    ("trailing_distance_atr", "num", "Trail distance (×ATR)", 1.5, 0.1, 10.0, 0.1, "%.1f"),
+    ("time_stop_enabled", "bool", "Time stop", True, 0, 0, 0, ""),
+    ("time_stop_seconds", "num", "Time stop (s)", 2700.0, 60, 86400, 60, "%.0f"),
+    ("reentry_cooldown_seconds", "num", "Re-entry cooldown (s)", 1800.0, 0, 86400, 60, "%.0f"),
+)
+
+
+def _strategy_tm_payload(own: bool, values: dict[str, Any]) -> dict[str, Any] | None:
+    """The ``trade_management`` block to save for a strategy, or None (use global)."""
+    if not own:
+        return None
+    out: dict[str, Any] = {}
+    for key, kind, _label, default, *_ in _STRATEGY_TM_FIELDS:
+        raw = values.get(key)
+        out[key] = bool(raw) if kind == "bool" else _num_or(raw, default)
+    return out
+
+
+def _strategy_tm_editor(
+    label: str,
+    existing: dict[str, Any] | None,
+    global_tm: dict[str, Any],
+) -> Callable[[], dict[str, Any] | None]:
+    """Build one strategy's "own trade management" section; returns a getter
+    for the block to save (None = follow the global settings)."""
+    start = {**(global_tm or {}), **(existing or {})}
+    widgets: dict[str, Any] = {}
+    with ui.expansion(label).classes("w-full text-sm"):
+        own = ui.switch(
+            "Use own trade management (instead of the global settings)",
+            value=bool(existing),
+        ).props("dense color=primary")
+        with ui.column().classes("w-full gap-1").bind_visibility_from(own, "value"):
+            ui.label(
+                "Starts from the global values. Saved values replace the global ones "
+                "for this strategy's positions; settings not listed stay global."
+            ).classes("text-xs text-slate-500")
+            with ui.row().classes("w-full flex-wrap gap-4 items-center"):
+                for key, kind, flabel, default, lo, hi, step, fmt in _STRATEGY_TM_FIELDS:
+                    if kind == "bool":
+                        widgets[key] = ui.switch(
+                            flabel, value=bool(start.get(key, default)),
+                        ).props("dense color=primary")
+                    else:
+                        widgets[key] = ui.number(
+                            label=flabel, value=_num_or(start.get(key), default),
+                            min=lo, max=hi, step=step, format=fmt,
+                        ).classes("w-36").props("dense")
+
+    def _get() -> dict[str, Any] | None:
+        return _strategy_tm_payload(
+            bool(own.value), {k: w.value for k, w in widgets.items()}
+        )
+
+    return _get
+
+
 def register_pages(app: FastAPI) -> None:
     settings = get_settings()
     try:
@@ -6008,6 +6087,24 @@ def register_pages(app: FastAPI) -> None:
                         tm_enabled_switch, "value"
                     )
 
+            # ── Per-strategy trade management (overrides the global block) ──
+            _strategy_tm_getters: dict[str, Callable[[], dict[str, Any] | None]] = {}
+            _launcher_strats_cfg = (config.get("launcher") or {}).get("strategies") or {}
+            with ui.card().classes("w-full rounded-lg border border-slate-200 mb-2"):
+                with ui.expansion("Per-strategy Trade Management").classes("w-full text-sm font-medium"):
+                    ui.label(
+                        "Give a strategy its own breakeven / partial / trailing / time-stop rules. "
+                        "Strategies without their own settings use the global Trade Management above. "
+                        "Wick Rejection manages its own exits on its card."
+                    ).classes("text-xs text-slate-500 mb-2")
+                    for _tm_name, _tm_label in STRATEGY_TM_EDITORS:
+                        _existing_tm = (_launcher_strats_cfg.get(_tm_name) or {}).get("trade_management")
+                        _strategy_tm_getters[_tm_name] = _strategy_tm_editor(
+                            _tm_label,
+                            _existing_tm if isinstance(_existing_tm, dict) else None,
+                            trade_management,
+                        )
+
             def _set_tm_defaults() -> None:
                 d = trade_management_defaults()
                 tm_enabled_switch.value = d["enabled"]
@@ -6888,10 +6985,24 @@ def register_pages(app: FastAPI) -> None:
                 "use_fast_atr": bool(tp_use_fast_atr_switch.value),
                 "fast_atr_length": int(tp_fast_atr_length_input.value or 4),
             }
-            # Keep each strategy's own ``trade_management`` block: the cards
-            # rebuild the strategy dicts from their fields, which would drop it.
+            # Per-strategy trade management from its editor: a block, or
+            # none (follow the global settings).
+            for _name, _getter in _strategy_tm_getters.items():
+                _new = _strategies_cfg.get(_name)
+                if not isinstance(_new, dict):
+                    continue
+                _block = _getter()
+                if _block is None:
+                    _new.pop("trade_management", None)
+                else:
+                    _new["trade_management"] = _block
+            # Keep the ``trade_management`` block of strategies without an
+            # editor: the cards rebuild the strategy dicts from their fields,
+            # which would drop it.
             _prev_strategies = _launcher_cfg.get("strategies") or {}
             for _name, _new in _strategies_cfg.items():
+                if _name in _strategy_tm_getters:
+                    continue
                 _prev = _prev_strategies.get(_name)
                 if (
                     isinstance(_new, dict)

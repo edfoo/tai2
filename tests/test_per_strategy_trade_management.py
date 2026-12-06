@@ -176,3 +176,37 @@ class TestLive:
             return service, calls
         service, calls = asyncio.run(run())
         assert not calls and not service._trade_mgmt_state[SYM].get("breakeven_done")
+
+
+# ── STRATEGY page editor ──────────────────────────────────────────────────────
+
+
+def _editor(existing: dict[str, Any] | None, global_tm: dict[str, Any]):
+    from nicegui import Client
+    from nicegui.page import page
+
+    from app.ui.pages import _strategy_tm_editor
+
+    client = Client(page("/strategy-tm-test"))
+    with client.content:
+        return _strategy_tm_editor("Trend Pullback", existing, global_tm)
+
+
+class TestEditor:
+    def test_no_block_follows_the_global_settings(self) -> None:
+        assert _editor(None, GLOBAL)() is None
+
+    def test_existing_block_round_trips_and_fills_from_global(self) -> None:
+        block = _editor({"breakeven_at_r": 1.0, "partial_tp_enabled": False}, GLOBAL)()
+        assert block is not None
+        assert block["breakeven_at_r"] == 1.0 and block["partial_tp_enabled"] is False
+        assert block["reentry_cooldown_seconds"] == 1800.0   # from the global block
+        assert block["enabled"] is True
+
+    def test_payload_keeps_zero(self) -> None:
+        from app.ui.pages import _strategy_tm_payload
+
+        out = _strategy_tm_payload(True, {"reentry_cooldown_seconds": 0, "breakeven_at_r": None})
+        assert out is not None
+        assert out["reentry_cooldown_seconds"] == 0.0 and out["breakeven_at_r"] == 0.7
+        assert _strategy_tm_payload(False, {"breakeven_at_r": 1.0}) is None
