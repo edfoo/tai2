@@ -103,6 +103,10 @@ class SimPosition:
     initial_size: float | None = None
     breakeven_done: bool = False
     partial_done: bool = False
+    # 1R in price % (entry fill → SL at entry), fixed for the position's life
+    # like live ``_trade_mgmt_state[...]["risk_pct"]``: breakeven and trailing
+    # move the SL but never change R.
+    initial_risk_pct: float | None = None
     # Strategy-owned exits fixed at entry (wick_rejection §3.2); runtime only,
     # not persisted.
     strategy_exit: StrategyExitParams | None = None

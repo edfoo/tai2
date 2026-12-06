@@ -1,5 +1,13 @@
 # Change Log
 
+## 2026-12-06
+- **Backtest trade management now matches live (time stop, 1R after breakeven, trailing ATR).** Three simulator bugs affected every backtest of a strategy on the global trade management (all but wick_rejection):
+  - The time stop counted step candles (`time_stop_candles`). With 1m `finer_ltf` steps, the live setting of 5 closed underwater trades after 5 minutes; live waits `time_stop_seconds` (1800s) and ignores the candle count. The simulator now uses the hold time (`candle.ts − entry_ts`) against `time_stop_seconds`.
+  - 1R was recomputed from the current SL. Once breakeven moved the SL to entry, R was unknown, so partial TP and trailing never fired after breakeven. The entry risk is now kept on `SimPosition.initial_risk_pct`, as live keeps `risk_pct` in the trade-management state.
+  - The trailing distance used an ATR of the step candles (1m in `finer_ltf`), about 4× tighter than live, which trails on the snapshot's `indicators.atr_pct` (15m). The engine now feeds that value (`Simulator.set_snapshot_atr_pct`); the candle estimate remains the fallback.
+  - Tests: `tests/test_backtest_trade_management.py` (5); the time-stop and breakeven tests fail on the old code.
+- **mean_reversion: `min_adx` with no ADX value no longer crashes the evaluation** (the debug message formatted `None`). Test: `tests/test_mean_reversion_review.py`.
+
 ## 2026-12-01
 - **Fill reconciler: settle each entry with its whole close order, once, after the entry; reconcile TP/SL-triggered closes.** Three bugs in `_reconcile_fills` (realised PnL on `executed_trades` rows):
   - Closes triggered by a TP/SL algo carry OKX's client id `O<digits>`, which was classed as manual, so a WR trade closed by its attached TP/SL never got a PnL (KITE, CAP, VANA, CXMT, RIVER, ASTS since 2026-11-30). `_is_manual_close_client_order_id` now treats `O<digits>` like an empty id: ambiguous, matched by symbol + side + time.

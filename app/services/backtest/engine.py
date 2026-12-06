@@ -642,6 +642,7 @@ class BacktestEngine:
                 candle_idx = start_indices[symbol] + step
                 snapshot = builder.build(candle_idx)
                 step_snapshots[symbol] = snapshot
+                self._feed_trade_atr(symbol, snapshot)
 
                 # Evaluate each selected strategy.
                 for strategy in self._strategies:
@@ -862,6 +863,7 @@ class BacktestEngine:
                     current_ts=eval_candle.ts,
                 )
                 step_snapshots[symbol] = snapshot
+                self._feed_trade_atr(symbol, snapshot)
 
                 # Evaluate each selected strategy.
                 for strategy in self._strategies:
@@ -968,6 +970,12 @@ class BacktestEngine:
         )
         for i in keep:
             self._simulator.open_position(**pending[i][0])
+
+    def _feed_trade_atr(self, symbol: str, snapshot: dict[str, Any]) -> None:
+        """Give the simulator the trade timeframe's ATR% for trailing stops
+        (live: ``indicators.atr_pct`` of the snapshot)."""
+        sym = ((snapshot.get("market_data") or {}).get(symbol) or {})
+        self._simulator.set_snapshot_atr_pct(symbol, (sym.get("indicators") or {}).get("atr_pct"))
 
     def _has_blocking_position(self, symbol: str, strategy_name: str) -> bool:
         if self._simulator.has_open_position(symbol, strategy_name):

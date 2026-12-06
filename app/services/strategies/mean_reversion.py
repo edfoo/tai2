@@ -489,7 +489,7 @@ class MeanReversionStrategy:
         if min_adx > 0 and (adx is None or adx < min_adx):
             helpers.emit_debug(
                 f"MeanReversion: {symbol} — no entry signal "
-                f"(ADX={adx:.1f} < min={min_adx:.1f})"
+                f"(ADX={'n/a' if adx is None else f'{adx:.1f}'} < min={min_adx:.1f})"
             )
             return None
         if max_adx > 0 and adx is not None and adx > max_adx:

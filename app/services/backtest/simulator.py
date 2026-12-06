@@ -218,16 +218,16 @@ class Simulator:
             if isinstance(_launcher.get("trade_management"), dict)
             else {}
         )
-        # Time-stop in candles.  Live defaults to a wall-clock ``time_stop_seconds``
-        # (45m); the backtest only steps on candles, so when ``time_stop_candles``
-        # is unset/0 we derive it from ``time_stop_seconds`` on the configured
-        # timeframe.  Without this the default backtest would hold underwater
-        # trades indefinitely while live cuts them at ~45m.
-        self._time_stop_candles = int(self._tm.get("time_stop_candles") or 0)
-        if self._time_stop_candles <= 0:
-            _ts_seconds = _to_positive_float(self._tm.get("time_stop_seconds"))
-            if _ts_seconds and timeframe_seconds and timeframe_seconds > 0:
-                self._time_stop_candles = max(1, int(math.ceil(_ts_seconds / timeframe_seconds)))
+        # Time stop: wall-clock ``time_stop_seconds``, as live
+        # (``_check_trade_management``; live ignores ``time_stop_candles``).
+        # Counting candles instead made the stop depend on the step size: with
+        # 1m finer_ltf steps, time_stop_candles=5 closed trades after 5 minutes
+        # where live waits 30.
+        self._time_stop_seconds = resolve_tm_params(self._tm).time_stop_seconds
+        # ATR% of the trade timeframe per symbol, fed by the engine from the
+        # snapshot (live trails on ``indicators.atr_pct``).  Without it the
+        # trailing distance came from the step candles (1m in finer_ltf).
+        self._snapshot_atr_pct: dict[str, float] = {}
 
     # ── Properties ────────────────────────────────────────────────────
 
@@ -642,10 +642,18 @@ class Simulator:
                 maintenance_margin_deduction=maintenance_deduction,
             )
 
+        initial_risk_pct: float | None = None
+        if sl_price is not None and sl_price > 0 and fill_price > 0:
+            _risk = (
+                (fill_price - sl_price) if direction == "long" else (sl_price - fill_price)
+            ) / fill_price * 100.0
+            initial_risk_pct = _risk if _risk > 0 else None
+
         position = SimPosition(
             symbol=symbol,
             direction=direction,
             size=size,
+            initial_risk_pct=initial_risk_pct,
             entry_price=fill_price,
             entry_ts=entry_ts,
             trade_id=trade_id,
@@ -993,9 +1001,12 @@ class Simulator:
         if entry <= 0:
             return False
 
-        # Risk distance from entry to SL (used as 1R).
-        risk_pct: float | None = None
-        if position.sl_price is not None and position.sl_price > 0:
+        # 1R = the entry→SL distance fixed at entry (live keeps it in the
+        # trade-management state).  Recomputing it from the current SL broke
+        # every rule after breakeven: SL at entry → R unknown → no partial TP
+        # and no trailing.  Fall back to the current SL only when unknown.
+        risk_pct: float | None = position.initial_risk_pct
+        if risk_pct is None and position.sl_price is not None and position.sl_price > 0:
             if position.is_long:
                 risk_pct = (entry - position.sl_price) / entry * 100.0
             else:
@@ -1015,19 +1026,21 @@ class Simulator:
 
         r_multiple = (best_pct / risk_pct) if (risk_pct and risk_pct > 0) else None
 
-        # Time-stop (backtest = candle-count, progress + underwater conditions).
-        time_stop_candles = self._time_stop_candles
+        # Time stop on wall-clock hold time, as live.  ``candle.ts − entry_ts``
+        # is the time from the entry (the entry candle's close) to this
+        # candle's close: both are open times of the same step timeframe.
+        held_seconds = (candle.ts - position.entry_ts) / 1000.0
         progress_r = (pnl_pct / risk_pct) if (risk_pct and risk_pct > 0) else None
         underwater_only = bool(tm.get("time_stop_underwater_only", True))
         timed_out = (
             bool(tm.get("time_stop_enabled", True))
-            and time_stop_candles > 0
-            and position.candles_held >= time_stop_candles
+            and self._time_stop_seconds > 0
+            and held_seconds >= self._time_stop_seconds
             and (progress_r is None or progress_r < float(tm.get("time_stop_min_r") or 0.3))
             and (not underwater_only or pnl_pct < 0.0)
         )
 
-        atr_pct = self._atr_pct(position.symbol)
+        atr_pct = self._snapshot_atr_pct.get(position.symbol) or self._atr_pct(position.symbol)
 
         decision = compute_trade_management_decision(
             resolve_tm_params(tm),
@@ -1082,8 +1095,16 @@ class Simulator:
 
         return False
 
+    def set_snapshot_atr_pct(self, symbol: str, atr_pct: Any) -> None:
+        """Record the trade timeframe's ATR% for *symbol* (from the snapshot's
+        ``indicators.atr_pct``, the value live trails on)."""
+        value = _to_positive_float(atr_pct)
+        if value is not None:
+            self._snapshot_atr_pct[symbol] = value
+
     def _atr_pct(self, symbol: str, period: int = 14) -> float | None:
-        """Estimate ATR percentage from the historical OHLC stream."""
+        """ATR% estimated from the step candles — the fallback when the engine
+        has not supplied the snapshot ATR (e.g. the simulator used alone)."""
         candles = self._recent_candles.get(symbol, [])
         if len(candles) < 2:
             return None
