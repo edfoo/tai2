@@ -64,6 +64,25 @@ def _extract_float(value: Any) -> float | None:
         return None
 
 
+def effective_trade_management(
+    global_tm: dict[str, Any] | None,
+    strategy_cfg: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Global ``trade_management`` with the strategy's overrides merged over it.
+
+    A launcher strategy may carry its own ``trade_management`` block (any
+    subset of the global keys, ``enabled`` included).  Keys it sets win; the
+    rest come from the global block.  No block → the global block unchanged.
+    Shared by live (``MarketService._trade_mgmt_config_for``) and the backtest
+    simulator so both resolve a position's rules the same way.
+    """
+    base = dict(global_tm or {})
+    override = (strategy_cfg or {}).get("trade_management") if isinstance(strategy_cfg, dict) else None
+    if isinstance(override, dict) and override:
+        base.update(override)
+    return base
+
+
 @dataclass(slots=True)
 class TradeMgmtParams:
     """Resolved trade-management parameters with defaults applied."""

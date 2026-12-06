@@ -42,6 +42,7 @@ from app.services.trade_management_rules import (
     StrategyExitParams,
     compute_strategy_exit,
     compute_trade_management_decision,
+    effective_trade_management,
     resolve_tm_params,
 )
 
@@ -224,10 +225,31 @@ class Simulator:
         # 1m finer_ltf steps, time_stop_candles=5 closed trades after 5 minutes
         # where live waits 30.
         self._time_stop_seconds = resolve_tm_params(self._tm).time_stop_seconds
+        # Per-strategy trade management: a launcher strategy's own
+        # ``trade_management`` block merged over the global one (live:
+        # ``MarketService._trade_mgmt_config_for``).  Cached per strategy.
+        self._tm_by_strategy: dict[str, dict[str, Any]] = {}
         # ATR% of the trade timeframe per symbol, fed by the engine from the
         # snapshot (live trails on ``indicators.atr_pct``).  Without it the
         # trailing distance came from the step candles (1m in finer_ltf).
         self._snapshot_atr_pct: dict[str, float] = {}
+
+    def _tm_for(self, strategy_name: str | None) -> dict[str, Any]:
+        """Trade management for a position of *strategy_name*."""
+        key = strategy_name or ""
+        cached = self._tm_by_strategy.get(key)
+        if cached is None:
+            strategies = self._strategy_config.get("strategies") or {}
+            strat_cfg = strategies.get(strategy_name) if strategy_name else None
+            cached = effective_trade_management(self._tm, strat_cfg)
+            self._tm_by_strategy[key] = cached
+        return cached
+
+    def _strategy_tm_override(self, strategy_name: str | None) -> dict[str, Any]:
+        strategies = self._strategy_config.get("strategies") or {}
+        cfg = strategies.get(strategy_name) if strategy_name else None
+        ov = cfg.get("trade_management") if isinstance(cfg, dict) else None
+        return ov if isinstance(ov, dict) else {}
 
     # ── Properties ────────────────────────────────────────────────────
 
@@ -725,9 +747,16 @@ class Simulator:
             self._open_positions.remove(position)
             self._closed_positions.append(position)
             self._last_close_ts[position.symbol] = close_ts
+            _ov = self._strategy_tm_override(position.strategy_name)
             if position.strategy_exit is not None:
                 self._last_close_cooldown[position.symbol] = (
                     position.strategy_exit.reentry_cooldown_seconds
+                )
+            elif _ov.get("reentry_cooldown_seconds") is not None:
+                # The strategy's own re-entry cooldown (live: the cleared
+                # state's strategy picks the trade-management block).
+                self._last_close_cooldown[position.symbol] = float(
+                    _ov.get("reentry_cooldown_seconds") or 0.0
                 )
             else:
                 self._last_close_cooldown.pop(position.symbol, None)
@@ -993,9 +1022,10 @@ class Simulator:
         ``compute_trade_management_decision`` (shared with live); only the
         intrabar fill estimate and position mutation stay here.
         """
-        tm = self._tm or {}
+        tm = self._tm_for(position.strategy_name)
         if not tm.get("enabled"):
             return False
+        params = resolve_tm_params(tm)
 
         entry = position.entry_price
         if entry <= 0:
@@ -1034,8 +1064,8 @@ class Simulator:
         underwater_only = bool(tm.get("time_stop_underwater_only", True))
         timed_out = (
             bool(tm.get("time_stop_enabled", True))
-            and self._time_stop_seconds > 0
-            and held_seconds >= self._time_stop_seconds
+            and params.time_stop_seconds > 0
+            and held_seconds >= params.time_stop_seconds
             and (progress_r is None or progress_r < float(tm.get("time_stop_min_r") or 0.3))
             and (not underwater_only or pnl_pct < 0.0)
         )
@@ -1043,7 +1073,7 @@ class Simulator:
         atr_pct = self._snapshot_atr_pct.get(position.symbol) or self._atr_pct(position.symbol)
 
         decision = compute_trade_management_decision(
-            resolve_tm_params(tm),
+            params,
             is_long=position.is_long,
             entry_price=entry,
             mark_price=mark,

@@ -51,6 +51,8 @@ from app.services.trade_management_rules import (
     compute_far_tp,
     compute_strategy_exit,
     compute_trailing_sl,
+    effective_trade_management,
+    resolve_tm_params,
     should_ratchet_sl,
 )
 from app.services.okx_metrics import fetch_funding_history, oi_delta_zscore, zscore_latest
@@ -2428,6 +2430,22 @@ class MarketService:
         """Return the trade_management config block (under strategy.trade_management)."""
         return (self._strategy_config.get("trade_management") or {}) if self._strategy_config else {}
 
+    def _trade_mgmt_config_for(self, strategy_name: str | None) -> dict[str, Any]:
+        """Trade management for a position of *strategy_name*: the global block
+        with that launcher strategy's ``trade_management`` overrides merged in."""
+        strat_cfg = None
+        if strategy_name:
+            strat_cfg = (self._launcher_config.get("strategies") or {}).get(strategy_name)
+        return effective_trade_management(self._trade_mgmt_config(), strat_cfg)
+
+    def _any_strategy_tm_enabled(self) -> bool:
+        """True when some launcher strategy enables trade management itself."""
+        for cfg in (self._launcher_config.get("strategies") or {}).values():
+            ov = cfg.get("trade_management") if isinstance(cfg, dict) else None
+            if isinstance(ov, dict) and bool(ov.get("enabled")):
+                return True
+        return False
+
     def _seed_trade_mgmt_state(
         self,
         *,
@@ -2451,7 +2469,7 @@ class MarketService:
         global rules.
         """
         symbol_key = symbol.upper()
-        tm = self._trade_mgmt_config()
+        tm = self._trade_mgmt_config_for(strategy_name)
         exit_params = StrategyExitParams.from_dict(strategy_exit)
         if not tm.get("enabled") and exit_params is None:
             return
@@ -2524,7 +2542,7 @@ class MarketService:
         if owned is not None:
             cooldown_sec = owned.reentry_cooldown_seconds
         else:
-            tm = self._trade_mgmt_config()
+            tm = self._trade_mgmt_config_for(old_state.get("strategy"))
             cooldown_sec = self._extract_float(tm.get("reentry_cooldown_seconds")) or 0.0
         if cooldown_sec > 0:
             self._reentry_cooldown_until[symbol_key] = time.time() + cooldown_sec
@@ -2574,10 +2592,15 @@ class MarketService:
         tm = self._trade_mgmt_config()
         global_enabled = bool(tm.get("enabled"))
         # Strategy-owned exits (wick_rejection §3.2) run even when global
-        # trade management is off.
-        if not global_enabled and not any(
-            isinstance(st, dict) and st.get("strategy_exit")
-            for st in self._trade_mgmt_state.values()
+        # trade management is off, and so do strategies that enable their own
+        # ``trade_management`` block.
+        if (
+            not global_enabled
+            and not self._any_strategy_tm_enabled()
+            and not any(
+                isinstance(st, dict) and st.get("strategy_exit")
+                for st in self._trade_mgmt_state.values()
+            )
         ):
             return
         snapshot = self._last_full_snapshot
@@ -2623,62 +2646,9 @@ class MarketService:
             else:
                 self._trade_mgmt_absent_polls.pop(sym, None)
 
-        be_enabled = bool(tm.get("breakeven_enabled", True))
-        be_at_r = self._extract_float(tm.get("breakeven_at_r"))
-        if be_at_r is None:
-            be_at_r = 0.7
-        be_buffer_pct = self._extract_float(tm.get("breakeven_buffer_pct"))
-        if be_buffer_pct is None:
-            be_buffer_pct = 0.05
-        partial_enabled = bool(tm.get("partial_tp_enabled", True))
-        partial_at_r = self._extract_float(tm.get("partial_tp_at_r"))
-        if partial_at_r is None:
-            partial_at_r = 0.8
-        partial_frac = self._extract_float(tm.get("partial_tp_fraction"))
-        if partial_frac is None:
-            partial_frac = 0.5
-        time_stop_enabled = bool(tm.get("time_stop_enabled", True))
-        time_stop_seconds = self._extract_float(tm.get("time_stop_seconds"))
-        if time_stop_seconds is None:
-            time_stop_seconds = 2700.0
-        time_stop_min_r = self._extract_float(tm.get("time_stop_min_r"))
-        if time_stop_min_r is None:
-            time_stop_min_r = 0.3
-        # Time-stops only fire when the position is UNDERWATER (pnl_pct < 0) by
-        # default.  A profitable-but-stalled position is NOT churned: it either
-        # reaches the breakeven/partial/trailing rungs or hits its own SL.  This
-        # eliminates the ~40%-of-exits "time_stop on a flat/slightly-positive
-        # position" churn that dominated the log analysis.  Set to False to
-        # restore the legacy behaviour (time-stop whenever R < time_stop_min_r).
-        time_stop_underwater_only = bool(tm.get("time_stop_underwater_only", True))
-        # Asymmetric exit: trailing stop on the remainder after partial TP.
-        trailing_enabled = bool(tm.get("trailing_enabled", True))
-        trailing_activate_r = self._extract_float(tm.get("trailing_activate_r"))
-        if trailing_activate_r is None:
-            trailing_activate_r = 0.8
-        trailing_distance_atr = self._extract_float(tm.get("trailing_distance_atr"))
-        if trailing_distance_atr is None:
-            trailing_distance_atr = 1.5
-        trailing_floor_r = self._extract_float(tm.get("trailing_floor_r"))
-        if trailing_floor_r is None:
-            trailing_floor_r = 0.5
-        trailing_floor_profit_pct = self._extract_float(tm.get("trailing_floor_profit_pct"))
-        if trailing_floor_profit_pct is None:
-            trailing_floor_profit_pct = 0.5
-        elif trailing_floor_profit_pct <= 0:
-            # Explicit 0/negative disables the profit floor → legacy R floor.
-            trailing_floor_profit_pct = None
-        trailing_step_r = self._extract_float(tm.get("trailing_step_r"))
-        if trailing_step_r is None:
-            trailing_step_r = 0.2
-        # Drop the fixed TP on the runner after the partial fires (asymmetric exit).
-        trailing_remove_tp = bool(tm.get("trailing_remove_tp", True))
-        # Optional far-out safety TP on the runner (R multiples beyond entry).
-        trailing_far_tp_mult = self._extract_float(tm.get("trailing_far_tp_mult"))
-        if trailing_far_tp_mult is not None and trailing_far_tp_mult <= 0:
-            trailing_far_tp_mult = None
-        # Software-stop loss: market-close when pnl_pct <= -sl_pct (hides the SL level).
-        software_stop_loss_enabled = bool(tm.get("software_stop_loss_enabled", True))
+        # Rule parameters are resolved per position (below): a launcher
+        # strategy may override the global block with its own
+        # ``trade_management`` (``effective_trade_management``).
 
         for pos in positions:
             if not isinstance(pos, dict):
@@ -2737,6 +2707,33 @@ class MarketService:
                 state = self._trade_mgmt_state.get(symbol)
                 if state is None:
                     continue
+
+            # ── This position's rules: global + its strategy's overrides ──
+            _pos_tm = self._trade_mgmt_config_for(state.get("strategy"))
+            _p = resolve_tm_params(_pos_tm)
+            # ``enabled`` defaults OFF here, as the global switch always did
+            # (resolve_tm_params defaults it on).
+            pos_tm_enabled = bool(_pos_tm.get("enabled"))
+            be_enabled = _p.breakeven_enabled
+            be_at_r = _p.breakeven_at_r
+            be_buffer_pct = _p.breakeven_buffer_pct
+            partial_enabled = _p.partial_tp_enabled
+            partial_at_r = _p.partial_tp_at_r
+            partial_frac = _p.partial_tp_fraction
+            time_stop_enabled = _p.time_stop_enabled
+            time_stop_seconds = _p.time_stop_seconds
+            time_stop_min_r = _p.time_stop_min_r
+            # Time-stops fire only on UNDERWATER positions by default.
+            time_stop_underwater_only = _p.time_stop_underwater_only
+            trailing_enabled = _p.trailing_enabled
+            trailing_activate_r = _p.trailing_activate_r
+            trailing_distance_atr = _p.trailing_distance_atr
+            trailing_floor_r = _p.trailing_floor_r
+            trailing_floor_profit_pct = _p.trailing_floor_profit_pct
+            trailing_step_r = _p.trailing_step_r
+            trailing_remove_tp = _p.trailing_remove_tp
+            trailing_far_tp_mult = _p.trailing_far_tp_mult
+            software_stop_loss_enabled = _p.software_stop_loss_enabled
 
             # Capture initial contracts on first observation.
             if state.get("initial_contracts") is None:
@@ -2874,8 +2871,15 @@ class MarketService:
                         name=f"trade-mgmt-{exit_decision.reason}-{symbol}",
                     )
                     continue
-                if not (global_enabled and owned_exit.use_global_trade_management):
+                if not (pos_tm_enabled and owned_exit.use_global_trade_management):
                     continue
+
+            # Trade management off for this position (globally, or by its
+            # strategy's override).  Previously a tracked position was managed
+            # by the global rules whenever any strategy-owned exit was open,
+            # even with global trade management off.
+            if not pos_tm_enabled:
+                continue
 
             # ── Software-stop loss ────────────────────────────────────────
             # Market-close when the monitored PnL crosses the SL threshold instead

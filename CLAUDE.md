@@ -68,7 +68,7 @@ uv run pytest
 ```
 - `pytest-xdist` runs with `-n auto` by default (see `pyproject.toml`); the suite takes ~15s.
 - Tests marked `network` hit live services and are skipped by default.
-- All tests must pass (1176 passing, 0 pre-existing failures as of 2026-12-06). Any failure is a regression.
+- All tests must pass (1185 passing, 0 pre-existing failures as of 2026-12-06). Any failure is a regression.
 
 ---
 
@@ -181,6 +181,7 @@ With `launcher.schedule="on_close"`, the scheduler waits for all positions to cl
 - Config lives under `runtime_config["launcher"]["strategies"][<name>]`; defaults in `strategies/defaults.py` (`strategy_defaults()` / `merged_config()`).
 - Each strategy may set `analysis_timeframe`; the snapshot then exposes `sym_data["timeframes"][<tf>]` (read via `resolve_analysis_block`).
 - Multiple strategies can fire on one symbol; each holds its own position keyed `strategy:SYMBOL`.
+- A strategy may override the global trade management with its own `trade_management` block in its config (merged over `strategy.trade_management` by `trade_management_rules.effective_trade_management`, live and backtest).
 
 ### Adding a strategy — every place that must change
 1. New module in `app/services/strategies/` implementing the `Strategy` protocol; defaults in `defaults.py`.

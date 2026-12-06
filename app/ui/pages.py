@@ -6888,6 +6888,18 @@ def register_pages(app: FastAPI) -> None:
                 "use_fast_atr": bool(tp_use_fast_atr_switch.value),
                 "fast_atr_length": int(tp_fast_atr_length_input.value or 4),
             }
+            # Keep each strategy's own ``trade_management`` block: the cards
+            # rebuild the strategy dicts from their fields, which would drop it.
+            _prev_strategies = _launcher_cfg.get("strategies") or {}
+            for _name, _new in _strategies_cfg.items():
+                _prev = _prev_strategies.get(_name)
+                if (
+                    isinstance(_new, dict)
+                    and "trade_management" not in _new
+                    and isinstance(_prev, dict)
+                    and isinstance(_prev.get("trade_management"), dict)
+                ):
+                    _new["trade_management"] = dict(_prev["trade_management"])
             _launcher_cfg["strategies"] = _strategies_cfg
             config["launcher"] = _launcher_cfg
             try:
