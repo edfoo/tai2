@@ -550,6 +550,24 @@ class LiquiditySweepStrategy:
         if entry_price is None:
             return None
 
+        # ── Reclaim still holds at entry ─────────────────────────────
+        # The sweep is read from the last closed candle, but the entry can
+        # happen later in the next bar (a position guard or cooldown can hold
+        # the first evaluation back).  If price has fallen back through the
+        # swept level by then, the reclaim failed: no fade.
+        if buy_signal and not entry_price > swing_low * (1.0 + reclaim_margin):
+            helpers.emit_debug(
+                f"LiquiditySweep: {symbol} — no signal (reclaim lost at entry: "
+                f"price={entry_price:.6g} <= swing_low={swing_low:.6g})"
+            )
+            return None
+        if sell_signal and not entry_price < swing_high * (1.0 - reclaim_margin):
+            helpers.emit_debug(
+                f"LiquiditySweep: {symbol} — no signal (reclaim lost at entry: "
+                f"price={entry_price:.6g} >= swing_high={swing_high:.6g})"
+            )
+            return None
+
         market_data: dict[str, Any] = snapshot.get("market_data") or {}
         sym_data = market_data.get(symbol) or {}
         indicators = resolve_analysis_block(sym_data, cfg)

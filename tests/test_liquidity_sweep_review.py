@@ -64,3 +64,50 @@ def test_ema_trend_requirement_off_by_default() -> None:
 def test_vwap_funding_gate_warns_in_backtest() -> None:
     cfg = {"strategies": {"vwap_reversion": {"enabled": True, "require_no_funding_bias": True}}}
     assert any("require_no_funding_bias" in m for m in backtest_data_gaps(cfg))
+
+
+class TestReclaimHoldsAtEntry:
+    """The sweep is read from the closed candle; the entry can come later in
+    the next bar.  If price is back through the swept level, the reclaim
+    failed and LS must not fade it."""
+
+    @staticmethod
+    def _run(sweep: dict[str, float], price: float):
+        from app.services.strategies import StrategyHelpers
+        from app.services.strategies.liquidity_sweep import LiquiditySweepStrategy
+
+        # 11 range candles 99–101 (no pivots → trailing min/max ≈ 98.99/101.01).
+        prior = [{"open": 100.0, "high": 101.0 + i * 0.001, "low": 99.0 - i * 0.001,
+                  "close": 100.0, "volume": 100.0} for i in range(11)]
+        block = {"adx": {"value": 20.0}, "atr_pct": 2.0, "ohlcv": prior + [sweep],
+                 "bollinger_bands": {"lower": 95.0, "upper": 105.0, "middle": 100.0}}
+        snap = {"market_data": {"S": {"indicators": block}}}
+        log: list[str] = []
+        helpers = StrategyHelpers(
+            extract_float=lambda v: None if v is None else float(v),
+            emit_debug=log.append, get_last_price=lambda s: price,
+            compute_footprint=lambda s: {},
+        )
+        cfg = {"enabled": True, "analysis_timeframe": None, "htf_regime_preference": "off",
+               "lookback": 10, "sweep_penetration_mode": "pct", "require_volume_spike": False,
+               "max_adx": 0.0, "require_regime": False, "min_atr_pct": 0.0,
+               "require_close_in_va": False, "use_atr_sizing": False}
+        return LiquiditySweepStrategy().evaluate("S", snap, cfg, helpers), log
+
+    LOW_SWEEP = {"open": 99.5, "high": 100.8, "low": 98.5, "close": 100.5, "volume": 200.0}
+    HIGH_SWEEP = {"open": 100.5, "high": 101.5, "low": 99.2, "close": 99.5, "volume": 200.0}
+
+    def test_long_with_price_still_above_the_swept_low(self) -> None:
+        signal, _ = self._run(self.LOW_SWEEP, price=100.3)
+        assert signal is not None and signal.direction == "buy"
+
+    def test_long_blocked_when_price_fell_back_below(self) -> None:
+        signal, log = self._run(self.LOW_SWEEP, price=98.9)
+        assert signal is None
+        assert any("reclaim lost at entry" in line for line in log)
+
+    def test_short_blocked_when_price_rose_back_above(self) -> None:
+        assert self._run(self.HIGH_SWEEP, price=99.6)[0] is not None
+        signal, log = self._run(self.HIGH_SWEEP, price=101.2)
+        assert signal is None
+        assert any("reclaim lost at entry" in line for line in log)

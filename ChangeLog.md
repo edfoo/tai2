@@ -1,6 +1,7 @@
 # Change Log
 
 ## 2026-12-06
+- **liquidity_sweep: the reclaim must still hold at entry.** The sweep, reclaim and gates are read from the last closed candle; the entry price is the current price, which can come later in the next bar (a position guard or cooldown can hold the first evaluation back). A long is now dropped when price is back at or below the swept low (+ reclaim margin), a short when it is back above the swept high. Tests: `tests/test_liquidity_sweep_review.py` (+3).
 - **Backtest indicators cover the live window (200 candles), not the whole history.**
   - Live computes every indicator block on the latest `ohlcv_fetch_limit` (200) candles per timeframe. The backtest used every candle since the run start (200 warmup + everything elapsed, ≈1,700 15m bars by day 16), so the value area (MR `require_price_in_va`, TPB `require_poc_proximity`, VWAP), the swing lists (TPB/LS targets and stops) and the series lists differed from live and drifted through the run. The finer_ltf base block was also recomputed every 1m step on that growing window.
   - New `BacktestConfig.indicator_window` (default 200; `build_backtest_config(indicator_window=)`; 0 = old behaviour). `IndicatorCache(window=)` slices the frame, series and `ohlcv` to the window (value area / session VWAP / structure recomputed on it); the finer_ltf base block keeps window − 1 closed candles plus the forming one. Causal series keep their full-history values, so EMA200 (live: a 200-bar SMA, pandas-ta seeds with an SMA) still differs.
