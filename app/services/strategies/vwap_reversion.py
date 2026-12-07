@@ -460,7 +460,7 @@ class VWAPReversionStrategy:
         # Unified TP/SL via trade_management
         # ------------------------------------------------------------------
 
-        from app.services.trade_management import OrderContext, compute_tp_sl_pct
+        from app.services.trade_management import OrderContext, calculate, compute_tp_sl_pct
 
         entry_price = helpers.get_last_price(symbol)
         if entry_price is None:
@@ -539,26 +539,45 @@ class VWAPReversionStrategy:
         def _audit(msg: str) -> None:
             helpers.emit_debug(f"VWAPReversion: {symbol} — {msg} [trade_mgmt]")
 
+        ctx = OrderContext(
+            atr_tf_pct=atr_tf_pct,
+            atr_htf_pct=atr_htf_pct,
+            vpoc=vpoc,
+            value_area_width=va_width,
+            swing_high=swing_high,
+            swing_low=swing_low,
+            last_price=entry_price,
+            tp_target=tp_target,
+            sl_level=sl_level,
+            structural_sl_buffer_atr=structural_sl_buffer_atr,
+            atr_min_tp_mult=atr_min_tp_mult,
+            atr_max_tp_mult=atr_max_tp_mult,
+            atr_min_sl_mult=atr_min_sl_mult,
+            atr_max_sl_mult=atr_max_sl_mult,
+            min_reward_risk_ratio=min_reward_risk_ratio,
+        )
+
+        # ── Structural geometry must hold at the entry price ─────────
+        # When price has already travelled most of the way back to VWAP,
+        # the target (VWAP) no longer pays for the stop beyond the signal
+        # candle.  compute_tp_sl_pct would then fall back to ±ATR exits —
+        # a target past VWAP and a stop inside the setup — so the thesis
+        # is gone; drop the signal instead.
+        if tp_target is not None and sl_level is not None:
+            try:
+                calculate(entry_price, side, ctx)
+            except ValueError as exc:
+                helpers.emit_debug(
+                    f"VWAPReversion: {symbol} — no signal (structural R:R fails at entry: "
+                    f"{side} price={entry_price:.6g}, VWAP={vwap_value:.6g}, "
+                    f"SL level={sl_level:.6g}; {exc})"
+                )
+                return None
+
         tp_pct_final, sl_pct_final = compute_tp_sl_pct(
             entry=entry_price,
             side=side,
-            ctx=OrderContext(
-                atr_tf_pct=atr_tf_pct,
-                atr_htf_pct=atr_htf_pct,
-                vpoc=vpoc,
-                value_area_width=va_width,
-                swing_high=swing_high,
-                swing_low=swing_low,
-                last_price=entry_price,
-                tp_target=tp_target,
-                sl_level=sl_level,
-                structural_sl_buffer_atr=structural_sl_buffer_atr,
-                atr_min_tp_mult=atr_min_tp_mult,
-                atr_max_tp_mult=atr_max_tp_mult,
-                atr_min_sl_mult=atr_min_sl_mult,
-                atr_max_sl_mult=atr_max_sl_mult,
-                min_reward_risk_ratio=min_reward_risk_ratio,
-            ),
+            ctx=ctx,
             static_tp_pct=static_tp,
             static_sl_pct=static_sl,
             atr_tp_multiplier=atr_tp_multiplier if use_atr_sizing else None,

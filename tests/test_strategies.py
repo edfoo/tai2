@@ -2625,16 +2625,35 @@ class TestVWAPReversionStrategy:
         live ticker far from the last close cannot arm-bandit the entry."""
         strategy = VWAPReversionStrategy()
         # Last closed close = 95 (extended 2.5 ATR from VWAP=100 at ATR%=2%).
-        # The live ticker is at 98 — 1 ATR — which the OLD live-based gate
-        # would have used (→ no signal). With F2 the gate still fires because
-        # it reads the closed close; 98 is still below VWAP, so the setup holds.
+        # The live ticker is at 96 — 2 ATR — which the OLD live-based gate
+        # would have used (→ no signal at min 2.5). With F2 the gate still
+        # fires because it reads the closed close; at 96 the target (VWAP, 4
+        # away) still pays for the stop below the 94.9 low.
+        snapshot = _make_vr_snapshot(
+            vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(95.0), last_price=96.0,
+        )
+        config = _vr_bare(vwap_min_distance_atr=2.5, require_closeback=False)
+        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=96.0))
+        assert signal is not None
+        assert signal.direction == "buy"
+
+    def test_no_entry_when_vwap_no_longer_pays_for_the_stop(self) -> None:
+        """Live price still below VWAP but most of the way back: VWAP is 2
+        away, the stop below the signal candle's low 3.4 away.  The structural
+        geometry fails the R:R floor; the trade is dropped instead of falling
+        back to ±ATR exits (target past VWAP, stop inside the setup)."""
+        strategy = VWAPReversionStrategy()
+        log: list[str] = []
+        helpers = StrategyHelpers(
+            extract_float=MarketService._extract_float, emit_debug=log.append,
+            get_last_price=lambda symbol: 98.0, compute_footprint=lambda symbol: {},
+        )
         snapshot = _make_vr_snapshot(
             vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(95.0), last_price=98.0,
         )
         config = _vr_bare(vwap_min_distance_atr=2.0, require_closeback=False)
-        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=98.0))
-        assert signal is not None
-        assert signal.direction == "buy"
+        assert strategy.evaluate("BTC-USDT-SWAP", snapshot, config, helpers) is None
+        assert any("structural R:R fails at entry" in m for m in log)
 
     def test_no_entry_once_price_has_reverted_past_vwap(self) -> None:
         """The closed candle says long, but the live price is already above
@@ -2669,11 +2688,12 @@ class TestVWAPReversionStrategy:
         )
         config = _vr_bare(vwap_min_distance_atr=2.0, require_closeback=False)
         assert strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=95.0)) is None
-        # Live at 101 (0.5 ATR, still above VWAP): the closed-close gate fires.
+        # Live at 104 (2 ATR, still above VWAP with room to it): the
+        # closed-close gate fires.
         snapshot = _make_vr_snapshot(
-            vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(105.0), last_price=101.0,
+            vwap=100.0, atr_pct=2.0, ohlcv=_vr_ohlcv(105.0), last_price=104.0,
         )
-        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=101.0))
+        signal = strategy.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=104.0))
         assert signal is not None
         assert signal.direction == "sell"
 
