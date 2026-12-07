@@ -3900,6 +3900,12 @@ def register_pages(app: FastAPI) -> None:
                             ).props("dense color=primary")
                             ui.label("Volume RSI must be rising vs previous candle — volume momentum still building. OPT-IN; volume_rsi_min is the primary volume gate.").classes("text-xs text-slate-500")
                         with ui.row().classes("w-full flex-wrap gap-4 items-center mt-1"):
+                            sc_htf_trend_switch = ui.switch(
+                                "Require HTF trend direction",
+                                value=bool(_sc_cfg.get("require_htf_trend", False)),
+                            ).props("dense color=primary")
+                            ui.label("Longs only when HTF EMA50 > EMA200, shorts only when EMA50 < EMA200. The HTF regime gate only checks that the HTF is trending, not which way.").classes("text-xs text-slate-500")
+                        with ui.row().classes("w-full flex-wrap gap-4 items-center mt-1"):
                             sc_momentum_accel_switch = ui.switch(
                                 "Require momentum acceleration",
                                 value=bool(_sc_cfg.get("require_momentum_acceleration", False)),
@@ -4093,6 +4099,7 @@ def register_pages(app: FastAPI) -> None:
                 sc_accel_min_ratio_input.value = d["acceleration_min_ratio"]
                 sc_rsi_rising_switch.value = d["require_rsi_rising"]
                 sc_vol_rsi_rising_switch.value = d["require_volume_rsi_rising"]
+                sc_htf_trend_switch.value = d["require_htf_trend"]
                 sc_max_spike_ext_input.value = d["max_spike_extension_atr"]
                 sc_spike_lookback_input.value = d["spike_lookback"]
                 sc_require_regime_switch.value = d["require_regime"]
@@ -6830,6 +6837,7 @@ def register_pages(app: FastAPI) -> None:
                 "acceleration_min_ratio": float(sc_accel_min_ratio_input.value or 1.3),
                 "require_rsi_rising": bool(sc_rsi_rising_switch.value),
                 "require_volume_rsi_rising": bool(sc_vol_rsi_rising_switch.value),
+                "require_htf_trend": bool(sc_htf_trend_switch.value),
                 "max_spike_extension_atr": float(sc_max_spike_ext_input.value or 3.0),
                 "spike_lookback": int(sc_spike_lookback_input.value or 5),
                     "use_adaptive_atr": bool(sc_use_adaptive_atr_switch.value),

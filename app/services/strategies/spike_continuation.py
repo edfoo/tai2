@@ -44,6 +44,10 @@ class SpikeContinuationStrategy:
       - ``max_adx`` (float, default 0): legacy hard ADX ceiling. 0 = disabled.
       - ``max_adx_for_entry`` (float, default 32): late-entry killer. Blocks when
         ADX is already this high (trend is mature). 0 = disabled.
+      - ``require_htf_trend`` (bool, default False): longs only when the HTF
+        EMA50 > EMA200, shorts only when EMA50 < EMA200.  The HTF regime gate
+        only checks that the HTF is trending, not which way.  Auto-disabled
+        when no HTF data.
 
     Momentum acceleration filters (prevent entering at the top of a spike):
       - ``require_momentum_acceleration`` (bool, default False): current candle
@@ -542,8 +546,26 @@ class SpikeContinuationStrategy:
                 indicators, min_ratio=min_volume_ratio, lookback=volume_lookback
             )
 
+        # ── HTF trend direction ───────────────────────────────────────
+        # ``htf_regime_preference`` only asks whether the HTF is trending;
+        # this asks which way, so a 15m breakout against the HTF trend is
+        # not taken.
+        require_htf_trend = bool(cfg.get("require_htf_trend", False))
+        htf_indicators: dict[str, Any] = indicators.get("htf_indicators") or {}
+        htf_ma = htf_indicators.get("moving_averages") or {}
+        htf_ema50 = helpers.extract_float(htf_ma.get("ema_50"))
+        htf_ema200 = helpers.extract_float(htf_ma.get("ema_200"))
+        htf_trend_on = require_htf_trend and bool(htf_indicators)
+        htf_long_ok = not htf_trend_on or (
+            htf_ema50 is not None and htf_ema200 is not None and htf_ema50 > htf_ema200
+        )
+        htf_short_ok = not htf_trend_on or (
+            htf_ema50 is not None and htf_ema200 is not None and htf_ema50 < htf_ema200
+        )
+
         buy_signal = (
-            rsi_min <= rsi <= rsi_max
+            htf_long_ok
+            and rsi_min <= rsi <= rsi_max
             and bb_breakout_buy
             and (not require_candle_strength or candle_strong_buy)
             and (not require_momentum_acceleration or momentum_accelerating)
@@ -557,7 +579,8 @@ class SpikeContinuationStrategy:
         )
         # Sell signal: mirror
         sell_signal = (
-            (100.0 - rsi_max) <= rsi <= (100.0 - rsi_min)
+            htf_short_ok
+            and (100.0 - rsi_max) <= rsi <= (100.0 - rsi_min)
             and bb_breakout_sell
             and (not require_candle_strength or candle_strong_sell)
             and (not require_momentum_acceleration or momentum_accelerating)
@@ -649,6 +672,11 @@ class SpikeContinuationStrategy:
                 )
             else:
                 parts.append("oi=skipped(no data)")
+        if htf_trend_on:
+            parts.append(
+                f"htf_trend(long={'ok' if htf_long_ok else 'blocked'}, "
+                f"short={'ok' if htf_short_ok else 'blocked'})"
+            )
         if require_min_volume:
             parts.append(f"vol_participation={'ok' if volume_ok else 'blocked'}")
         helpers.emit_debug(f"SpikeContinuation: {symbol} — no signal ({', '.join(parts)})")

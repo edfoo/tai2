@@ -138,6 +138,9 @@ DEFAULT_SPIKE_CONTINUATION: dict[str, Any] = {
     # raises R:R to 2.0 (breakeven win rate ~33% vs ~40%).
     "max_spike_extension_atr": 3.0,
     "spike_lookback": 5,
+    # HTF direction: longs only in an HTF uptrend (EMA50 > EMA200), shorts
+    # only in a downtrend.  Opt-in; the regime gate above ignores direction.
+    "require_htf_trend": False,
     # Liquidity-aware gates (§3).  OI confirmation is ON by default for SC:
     # momentum continuation specifically benefits from fresh leverage (rising
     # OI for longs / falling for shorts) separating a real impulse from a

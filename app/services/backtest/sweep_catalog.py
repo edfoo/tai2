@@ -116,6 +116,7 @@ STRATEGY_SWEEP_PARAMS: dict[str, dict[str, str]] = {
         "require_volume_rsi_rising": "true, false",
         "require_oi_confirmation": "true, false",
         "oi_min_zscore": "0.3, 0.7, 1.0",
+        "require_htf_trend": "true, false",
         "exit_on_momentum_rollover": "true, false",
         # Volume-participation gate (§3).
         "require_min_volume": "true, false",

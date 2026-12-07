@@ -1862,6 +1862,42 @@ class TestSpikeContinuationStrategy:
         assert signal.direction == "buy"
 
 
+class TestSpikeContinuationHtfTrend:
+    """``require_htf_trend``: the breakout must go the HTF EMA50/EMA200 way."""
+
+    def _eval(self, htf: dict[str, Any] | None, **cfg: Any):
+        strategy = SpikeContinuationStrategy()
+        helpers = _make_helpers(last_price=106.0)
+        snapshot = _make_spike_snapshot(
+            rsi=65.0,
+            last_price=106.0,
+            volume_rsi_series=[40.0, 45.0, 50.0, 80.0, 82.0],
+        )
+        if htf is not None:
+            ind = snapshot["market_data"]["BTC-USDT-SWAP"]["indicators"]
+            ind["htf_indicators"] = {"moving_averages": htf}
+        config = _sc_bare(
+            volume_rsi_min=75.0, rsi_min=55.0, rsi_max=75.0,
+            max_spike_extension_atr=0, **cfg,
+        )
+        return strategy.evaluate("BTC-USDT-SWAP", snapshot, config, helpers)
+
+    def test_long_blocked_in_htf_downtrend(self) -> None:
+        assert self._eval({"ema_50": 90.0, "ema_200": 100.0}, require_htf_trend=True) is None
+
+    def test_long_allowed_in_htf_uptrend(self) -> None:
+        sig = self._eval({"ema_50": 100.0, "ema_200": 90.0}, require_htf_trend=True)
+        assert sig is not None and sig.direction == "buy"
+
+    def test_off_by_default(self) -> None:
+        sig = self._eval({"ema_50": 90.0, "ema_200": 100.0})
+        assert sig is not None and sig.direction == "buy"
+
+    def test_auto_disabled_without_htf_data(self) -> None:
+        sig = self._eval(None, require_htf_trend=True)
+        assert sig is not None and sig.direction == "buy"
+
+
 # ── Mean Reversion HTF-absent guard ──────────────────────────────────────────
 
 
