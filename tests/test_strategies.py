@@ -578,6 +578,55 @@ class TestMeanReversionStrategy:
         assert signal.sl_pct is not None
         assert abs(signal.sl_pct - 3.11) < 0.05
 
+    @staticmethod
+    def _anchor_signal(entry: float, swing: float | None, pivots: list[float] | None,
+                       candle_low: float, va_low: float | None = None, side: str = "long"):
+        """MR signal with structure pivots; ATR 2%, buffer 1 ATR, BB middle 100 / 80."""
+        mr = MeanReversionStrategy()
+        rsi = 20.0 if side == "long" else 80.0
+        mid = 100.0 if side == "long" else 80.0
+        snapshot = _make_snapshot(rsi=rsi, atr_pct=2.0, bb_middle=mid)
+        ind = snapshot["market_data"]["BTC-USDT-SWAP"]["indicators"]
+        key = "swing_low" if side == "long" else "swing_high"
+        ind[key] = swing
+        if pivots is not None:
+            ind["structure"] = {key + "s": [{"index": i, "price": p} for i, p in enumerate(pivots)]}
+        if va_low is not None:
+            ind["value_area_low" if side == "long" else "value_area_high"] = va_low
+        ind["ohlcv"] = [{"ts": 1, "open": entry, "high": max(entry, candle_low),
+                         "low": min(entry, candle_low), "close": entry, "volume": 100.0}]
+        config = _mr_bare(use_atr_sizing=False, use_structural_sizing=True,
+                          structural_sl_buffer_atr=1.0)
+        return mr.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=entry))
+
+    def test_structural_sl_skips_swing_low_above_entry(self) -> None:
+        # Latest pivot 97 is above the 95 entry: the old code mirrored it into
+        # a 0.6% stop.  The nearest pivot below (92) anchors instead:
+        # 92 - 1.9 = 90.1 → (95 - 90.1) / 95 = 5.16%.
+        signal = self._anchor_signal(95.0, swing=97.0, pivots=[88.0, 92.0, 97.0], candle_low=93.5)
+        assert signal is not None and signal.direction == "buy"
+        assert abs(signal.sl_pct - 5.16) < 0.05
+
+    def test_structural_sl_candle_low_when_no_pivot_below(self) -> None:
+        # Pivots 96/97 above the entry, no VA → candle low 93.5 - 1.9 = 91.6 → 3.58%.
+        signal = self._anchor_signal(95.0, swing=97.0, pivots=[96.0, 97.0], candle_low=93.5)
+        assert signal is not None
+        assert abs(signal.sl_pct - 3.58) < 0.05
+
+    def test_structural_sl_skips_va_low_above_entry(self) -> None:
+        # VA low 96 above the entry is skipped too → candle low anchor (3.58%).
+        signal = self._anchor_signal(95.0, swing=None, pivots=None, candle_low=93.5, va_low=96.0)
+        assert signal is not None
+        assert abs(signal.sl_pct - 3.58) < 0.05
+
+    def test_structural_sl_short_skips_swing_high_below_entry(self) -> None:
+        # Short at 85 (BB middle 80): pivot 83 below the entry is skipped; the
+        # nearest above (88) anchors: 88 + 1.7 = 89.7 → (89.7 - 85) / 85 = 5.53%.
+        signal = self._anchor_signal(85.0, swing=83.0, pivots=[92.0, 88.0, 83.0],
+                                     candle_low=86.5, side="short")
+        assert signal is not None and signal.direction == "sell"
+        assert abs(signal.sl_pct - 5.53) < 0.05
+
     def test_structural_sizing_falls_back_to_va_low(self) -> None:
         """When no swing_low, structural SL should anchor to value_area_low."""
         mr = MeanReversionStrategy()

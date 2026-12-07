@@ -614,31 +614,43 @@ class MeanReversionStrategy:
                 va_low = helpers.extract_float(indicators.get("value_area_low"))
                 va_high = helpers.extract_float(indicators.get("value_area_high"))
 
+                # Only anchors on the protective side of the entry count: at
+                # an MR long, price has just made new lows, so the latest
+                # pivot low is usually ABOVE the entry.  Anchoring there gave
+                # a level above the entry, which calculate() mirrors into a
+                # tiny stop (its abs distance, clamped to the ATR minimum).
+                _structure = indicators.get("structure") or {}
                 if side == "long":
                     tp_target = bb_middle
-                    if swing_low is not None:
-                        sl_level = swing_low - _buffer * atr_price
-                    elif va_low is not None:
-                        sl_level = va_low - _buffer * atr_price
-                    elif curr_low is not None:
-                        sl_level = curr_low - _buffer * atr_price
+                    _anchor, _src = _protective_anchor(
+                        side, entry_price,
+                        _pivot_prices(_structure.get("swing_lows"), swing_low, helpers),
+                        va_low, curr_low,
+                    )
+                    swing_low = _anchor if _src == "swing" else None
+                    if _anchor is not None:
+                        sl_level = _anchor - _buffer * atr_price
                     else:
                         helpers.emit_debug(
                             f"MeanReversion: {symbol} — structural SL unavailable "
-                            "(no swing_low / value_area_low / candle low); falling back to ATR/static"
+                            "(no swing low / value_area_low / candle low below the entry); "
+                            "falling back to ATR/static"
                         )
                 else:
                     tp_target = bb_middle
-                    if swing_high is not None:
-                        sl_level = swing_high + _buffer * atr_price
-                    elif va_high is not None:
-                        sl_level = va_high + _buffer * atr_price
-                    elif curr_high is not None:
-                        sl_level = curr_high + _buffer * atr_price
+                    _anchor, _src = _protective_anchor(
+                        side, entry_price,
+                        _pivot_prices(_structure.get("swing_highs"), swing_high, helpers),
+                        va_high, curr_high,
+                    )
+                    swing_high = _anchor if _src == "swing" else None
+                    if _anchor is not None:
+                        sl_level = _anchor + _buffer * atr_price
                     else:
                         helpers.emit_debug(
                             f"MeanReversion: {symbol} — structural SL unavailable "
-                            "(no swing_high / value_area_high / candle high); falling back to ATR/static"
+                            "(no swing high / value_area_high / candle high above the entry); "
+                            "falling back to ATR/static"
                         )
 
             tp_pct_final: float | None = None
@@ -784,3 +796,41 @@ class MeanReversionStrategy:
             )
         helpers.emit_debug(f"MeanReversion: {symbol} — no entry signal ({', '.join(parts)})")
         return None
+
+
+def _pivot_prices(pivots: Any, latest: float | None, helpers: Any) -> list[float]:
+    """Pivot prices from ``structure`` swing lists, plus the flattened scalar."""
+    out: list[float] = []
+    for p in pivots or []:
+        price = helpers.extract_float(p.get("price")) if isinstance(p, dict) else None
+        if price is not None and price > 0:
+            out.append(price)
+    if latest is not None and latest > 0:
+        out.append(latest)
+    return out
+
+
+def _protective_anchor(
+    side: str, entry: float, pivots: list[float], va_edge: float | None, candle_extreme: float | None,
+) -> tuple[float | None, str | None]:
+    """Structural SL anchor on the protective side of *entry*.
+
+    Long: the nearest pivot low below the entry, else the value-area low if
+    below, else the signal candle's low if below.  Short mirrors.  Returns
+    ``(anchor, source)``; ``(None, None)`` when nothing qualifies.
+    """
+    if side == "long":
+        below = [p for p in pivots if p < entry]
+        if below:
+            return max(below), "swing"
+        for level, src in ((va_edge, "va"), (candle_extreme, "candle")):
+            if level is not None and 0 < level < entry:
+                return level, src
+    else:
+        above = [p for p in pivots if p > entry]
+        if above:
+            return min(above), "swing"
+        for level, src in ((va_edge, "va"), (candle_extreme, "candle")):
+            if level is not None and level > entry:
+                return level, src
+    return None, None
