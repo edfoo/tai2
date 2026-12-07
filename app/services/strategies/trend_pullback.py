@@ -680,24 +680,24 @@ class TrendPullbackStrategy:
                     _max_tp_dist = atr_max_tp_mult * atr_price
                     _within = [p for p in _tp_cands if p - entry_price <= _max_tp_dist]
                     tp_target = max(_within if _within else _tp_cands)
-                # Fix 6: anchor SL to structural invalidation — the nearest
-                # swing low below entry, else below the pullback level by a
-                # volatility buffer, else (last resort) the candle wick.
+                # Fix 6: anchor SL to structural invalidation — beyond ALL of
+                # the nearest swing low below entry, the pullback level and the
+                # signal candle's low.  The nearest pivot alone can be a minor
+                # one just under price, inside the pullback: the stop then sat
+                # above the level being defended and was clamped to the ATR
+                # minimum (1–2 minute stop-outs).
                 _below = [
                     helpers.extract_float(sl.get("price"))
                     for sl in swing_lows if isinstance(sl, dict)
                 ]
                 _below = [p for p in _below if p is not None and p < entry_price]
-                _sl_anchor = max(_below) if _below else None
-                if _sl_anchor is not None:
-                    sl_level = _sl_anchor - structural_sl_buffer_atr * atr_price
-                elif pullback_level is not None:
-                    sl_level = pullback_level - structural_sl_buffer_atr * atr_price
-                elif curr_low is not None:
-                    sl_level = curr_low - structural_sl_buffer_atr * atr_price
-                    helpers.emit_debug(
-                        f"TrendPullback: {symbol} — structural SL fell back to wick anchor (no swing/level)"
-                    )
+                _anchors = [a for a in (
+                    max(_below) if _below else None,
+                    pullback_level,
+                    curr_low if curr_low is not None and curr_low < entry_price else None,
+                ) if a is not None]
+                if _anchors:
+                    sl_level = min(_anchors) - structural_sl_buffer_atr * atr_price
             else:
                 # Symmetric short-side fix: target the FARTHEST swing low below
                 # entry (within the ATR max clamp) so the downtrend can run.
@@ -715,16 +715,13 @@ class TrendPullbackStrategy:
                     for sh in swing_highs if isinstance(sh, dict)
                 ]
                 _above = [p for p in _above if p is not None and p > entry_price]
-                _sl_anchor = min(_above) if _above else None
-                if _sl_anchor is not None:
-                    sl_level = _sl_anchor + structural_sl_buffer_atr * atr_price
-                elif pullback_level is not None:
-                    sl_level = pullback_level + structural_sl_buffer_atr * atr_price
-                elif curr_high is not None:
-                    sl_level = curr_high + structural_sl_buffer_atr * atr_price
-                    helpers.emit_debug(
-                        f"TrendPullback: {symbol} — structural SL fell back to wick anchor (no swing/level)"
-                    )
+                _anchors = [a for a in (
+                    min(_above) if _above else None,
+                    pullback_level,
+                    curr_high if curr_high is not None and curr_high > entry_price else None,
+                ) if a is not None]
+                if _anchors:
+                    sl_level = max(_anchors) + structural_sl_buffer_atr * atr_price
 
         tp_pct_final, sl_pct_final = compute_tp_sl_pct(
             entry=entry_price,

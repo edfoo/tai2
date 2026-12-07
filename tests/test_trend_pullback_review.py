@@ -142,3 +142,40 @@ class TestCompletedPullbackUsesTouchedLevel:
         signal, log = self._run(vwap=95.0)  # VWAP untouched, far below the close
         assert signal is None
         assert any("pullback touch not completed" in line for line in log)
+
+
+class TestStopAnchor:
+    """The structural stop sits beyond the nearest pivot, the pullback level
+    AND the signal candle's extreme, never inside the pullback."""
+
+    def _run(self, swing_lows: list[float]) -> Any:
+        snap = _snapshot(HAMMER)  # candle low 99.0, EMA21 100, entry 100.1, ATR 1.5%
+        snap["market_data"][SYM]["indicators"]["structure"] = {
+            "swing_lows": [{"price": p} for p in swing_lows],
+            "swing_highs": [{"price": 104.0}],
+        }
+        helpers = StrategyHelpers(
+            extract_float=lambda v: None if v is None else float(v),
+            emit_debug=lambda m: None, get_last_price=lambda s: 100.1,
+            compute_footprint=lambda s: {},
+        )
+        cfg = {"enabled": True, "analysis_timeframe": None, "htf_regime_preference": "off",
+               "use_vwap_as_level": False, "require_poc_proximity": False,
+               "require_trend_side_approach": False, "use_structural_sizing": True,
+               "use_fast_atr": False, "use_adaptive_atr": False,
+               "structural_sl_buffer_atr": 0.15, "atr_min_sl_mult": 0.3}
+        return TrendPullbackStrategy().evaluate(SYM, snap, cfg, helpers)
+
+    def test_minor_pivot_just_under_entry_does_not_set_the_stop(self) -> None:
+        # Old: pivot 99.9 − 0.15 ATR → 0.42%, clamped to 0.3 ATR (0.45%).
+        # New: below the 99.0 candle low: 99.0 − 0.225 = 98.775 → 1.32%.
+        signal = self._run([97.0, 99.9])
+        assert signal is not None and signal.direction == "buy"
+        assert abs(signal.sl_pct - 1.32) < 0.02
+
+    def test_deeper_pivot_below_the_candle_sets_the_stop(self) -> None:
+        # Nearest pivot below entry is 98.5, under the candle low → it anchors:
+        # 98.5 − 0.225 = 98.275 → 1.82%.
+        signal = self._run([98.5])
+        assert signal is not None
+        assert abs(signal.sl_pct - 1.82) < 0.02
