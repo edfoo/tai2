@@ -1,6 +1,8 @@
 # Change Log
 
 ## 2026-12-09
+- **Tests never reach the live Postgres or Redis.** `.env` on the live checkout points at the production database, and execution paths under test open the pool lazily from it, so every test run on master since September wrote fake rows into `executed_trades` (TEST-USDT-SWAP, and BTC-USDT-SWAP at 0.03; zero PnL/fees). New `tests/conftest.py` blanks `DATABASE_URL`/`REDIS_URL` and makes `asyncpg.create_pool`/`connect` and `redis.asyncio.from_url` raise for every test. The 2,306 fake rows were removed from the live table (backup kept outside the repo); 265 real trades remain.
+- **`scripts/run_wr_backtest.py`:** wick_rejection backtest with the live settings (read-only from Postgres, or a `--settings` snapshot), `--overrides` for the WR config, 1H base + 1m eval; writes `trades.csv`, `summary.json`, `run_config.json`. Reproduces the Nov 9–25 reference run exactly (51 trades, +101.00).
 - **wick_rejection: optional `wake_min_candle_pct` wake-profile condition.** When set, the forming candle must already be up at least this % (the counterpart of `wake_max_candle_pct`). Not in the defaults, the UI or the saved config, so it is off and live WR behaviour is unchanged. Tests: `test_wick_rejection.py`.
 
 ## 2026-12-07

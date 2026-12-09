@@ -68,6 +68,7 @@ uv run pytest
 ```
 - `pytest-xdist` runs with `-n auto` by default (see `pyproject.toml`); the suite takes ~15s.
 - Tests marked `network` hit live services and are skipped by default.
+- `tests/conftest.py` blocks Postgres and Redis for every test (the live `.env` points at production). Tests that need a pool or Redis inject a fake; never remove the guard.
 - All tests must pass (1227 passing, 0 pre-existing failures as of 2026-12-09). Any failure is a regression.
 
 ---
