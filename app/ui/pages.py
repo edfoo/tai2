@@ -3581,6 +3581,18 @@ def register_pages(app: FastAPI) -> None:
                                 min=0.5, max=20.0, step=0.5, format="%.1f",
                             ).classes("w-32").props("dense")
                             ui.label("ATR clamps applied to structural TP/SL distances.").classes("text-xs text-slate-500")
+                        with ui.row().classes("w-full flex-wrap gap-4 items-center mt-1"):
+                            mr_max_struct_sl_input = ui.number(
+                                label="Skip if stop > (×ATR)",
+                                value=float(_mr_cfg.get("max_structural_sl_atr") or 0.0),
+                                min=0.0, max=20.0, step=0.5, format="%.1f",
+                            ).classes("w-40").props("dense")
+                            mr_max_sl_pct_input = ui.number(
+                                label="Skip if stop > (%)",
+                                value=float(_mr_cfg.get("max_sl_pct") or 0.0),
+                                min=0.0, max=50.0, step=0.5, format="%.1f",
+                            ).classes("w-40").props("dense")
+                            ui.label("Skip the trade instead of clamping the stop inside the structure (0 = off).").classes("text-xs text-slate-500")
 
                         # ATR sizing (priority 2)
                         ui.label("ATR sizing (priority 2 — fallback when structural is unavailable or off)").classes("text-xs font-semibold text-slate-500 mt-2")
@@ -3709,6 +3721,8 @@ def register_pages(app: FastAPI) -> None:
                 mr_atr_max_tp_input.value = d["atr_max_tp_mult"]
                 mr_atr_min_sl_input.value = d["atr_min_sl_mult"]
                 mr_atr_max_sl_input.value = d["atr_max_sl_mult"]
+                mr_max_struct_sl_input.value = d["max_structural_sl_atr"]
+                mr_max_sl_pct_input.value = d["max_sl_pct"]
                 mr_atr_tp_mult_input.value = d["atr_tp_multiplier"]
                 mr_atr_sl_mult_input.value = d["atr_sl_multiplier"]
                 mr_min_atr_pct_input.value = d["min_atr_pct"]
@@ -6805,6 +6819,8 @@ def register_pages(app: FastAPI) -> None:
                 "atr_max_tp_mult": float(mr_atr_max_tp_input.value or 4.0),
                 "atr_min_sl_mult": float(mr_atr_min_sl_input.value or 0.3),
                 "atr_max_sl_mult": float(mr_atr_max_sl_input.value or 3.0),
+                "max_structural_sl_atr": float(mr_max_struct_sl_input.value or 0.0),
+                "max_sl_pct": float(mr_max_sl_pct_input.value or 0.0),
                 "use_atr_sizing": bool(mr_use_atr_sizing_switch.value),
                 "atr_tp_multiplier": float(mr_atr_tp_mult_input.value or 1.8),
                 "atr_sl_multiplier": float(mr_atr_sl_mult_input.value or 1.0),

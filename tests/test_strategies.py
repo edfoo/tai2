@@ -580,7 +580,8 @@ class TestMeanReversionStrategy:
 
     @staticmethod
     def _anchor_signal(entry: float, swing: float | None, pivots: list[float] | None,
-                       candle_low: float, va_low: float | None = None, side: str = "long"):
+                       candle_low: float, va_low: float | None = None, side: str = "long",
+                       **cfg: Any):
         """MR signal with structure pivots; ATR 2%, buffer 1 ATR, BB middle 100 / 80."""
         mr = MeanReversionStrategy()
         rsi = 20.0 if side == "long" else 80.0
@@ -596,7 +597,7 @@ class TestMeanReversionStrategy:
         ind["ohlcv"] = [{"ts": 1, "open": entry, "high": max(entry, candle_low),
                          "low": min(entry, candle_low), "close": entry, "volume": 100.0}]
         config = _mr_bare(use_atr_sizing=False, use_structural_sizing=True,
-                          structural_sl_buffer_atr=1.0)
+                          structural_sl_buffer_atr=1.0, **cfg)
         return mr.evaluate("BTC-USDT-SWAP", snapshot, config, _make_helpers(last_price=entry))
 
     def test_structural_sl_skips_swing_low_above_entry(self) -> None:
@@ -606,6 +607,18 @@ class TestMeanReversionStrategy:
         signal = self._anchor_signal(95.0, swing=97.0, pivots=[88.0, 92.0, 97.0], candle_low=93.5)
         assert signal is not None and signal.direction == "buy"
         assert abs(signal.sl_pct - 5.16) < 0.05
+
+    def test_max_structural_sl_atr_skips_far_stop(self) -> None:
+        # Stop 90.1 is 4.9 from the 95 entry = 2.58 ATR (ATR 1.9).
+        args = dict(entry=95.0, swing=97.0, pivots=[88.0, 92.0, 97.0], candle_low=93.5)
+        assert self._anchor_signal(**args, max_structural_sl_atr=2.5) is None
+        assert self._anchor_signal(**args, max_structural_sl_atr=3.0) is not None
+
+    def test_max_sl_pct_skips_far_stop(self) -> None:
+        # Stop 5.16% from the entry.
+        args = dict(entry=95.0, swing=97.0, pivots=[88.0, 92.0, 97.0], candle_low=93.5)
+        assert self._anchor_signal(**args, max_sl_pct=5.0) is None
+        assert self._anchor_signal(**args, max_sl_pct=6.0) is not None
 
     def test_structural_sl_candle_low_when_no_pivot_below(self) -> None:
         # Pivots 96/97 above the entry, no VA → candle low 93.5 - 1.9 = 91.6 → 3.58%.

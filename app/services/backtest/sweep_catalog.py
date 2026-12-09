@@ -87,6 +87,8 @@ STRATEGY_SWEEP_PARAMS: dict[str, dict[str, str]] = {
         "atr_min_sl_mult": "0.2, 0.3, 0.5",
         "atr_max_sl_mult": "2.0, 3.0, 4.0",
         "atr_tp_multiplier": "1.2, 1.8, 2.5",
+        "max_structural_sl_atr": "0, 2.0, 3.0, 4.0",
+        "max_sl_pct": "0, 4.0, 6.0, 8.0",
         "atr_sl_multiplier": "0.7, 1.0, 1.5",
         # Analysis/regime selectors (read by the engine's analyse path).
         "analysis_timeframe": "15m, 1H, 4H",

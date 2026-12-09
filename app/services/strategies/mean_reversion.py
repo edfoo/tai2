@@ -77,6 +77,12 @@ class MeanReversionStrategy:
         must be at least this × ATR% from entry.
       - ``atr_max_sl_mult`` (float, default 3.0): structural SL distance
         capped at this × ATR% from entry.
+      - ``max_structural_sl_atr`` (float, default 0 = off): skip the trade
+        when the structural stop (anchor + buffer) is further than this ×
+        ATR from the entry, instead of letting ``atr_max_sl_mult`` pull the
+        stop inside the structure.
+      - ``max_sl_pct`` (float, default 0 = off): skip the trade when the
+        final stop is further than this % from the entry.
       - ``use_atr_sizing`` (bool, default True)
       - ``atr_tp_multiplier`` (float, default 1.8): TP = multiplier × ATR%.
         Must be >= atr_sl_multiplier so the reward-to-risk ratio is >= 1.0;
@@ -182,6 +188,8 @@ class MeanReversionStrategy:
         atr_max_sl_mult = helpers.extract_float(cfg.get("atr_max_sl_mult"))
         if atr_max_sl_mult is None:
             atr_max_sl_mult = 3.0
+        max_structural_sl_atr = helpers.extract_float(cfg.get("max_structural_sl_atr")) or 0.0
+        max_sl_pct = helpers.extract_float(cfg.get("max_sl_pct")) or 0.0
         use_atr_sizing = bool(cfg.get("use_atr_sizing", True))
         atr_tp_multiplier = helpers.extract_float(cfg.get("atr_tp_multiplier"))
         if atr_tp_multiplier is None:
@@ -653,6 +661,19 @@ class MeanReversionStrategy:
                             "falling back to ATR/static"
                         )
 
+            if (
+                sl_level is not None
+                and max_structural_sl_atr > 0
+                and entry_price
+                and abs(entry_price - sl_level) > max_structural_sl_atr * (atr_tf_pct / 100.0) * entry_price
+            ):
+                helpers.emit_debug(
+                    f"MeanReversion: {symbol} — no signal (structural stop "
+                    f"{abs(entry_price - sl_level) / entry_price * 100:.2f}% is more than "
+                    f"{max_structural_sl_atr:g} ATR ({atr_tf_pct:.2f}%) from the entry)"
+                )
+                return None
+
             tp_pct_final: float | None = None
             sl_pct_final: float | None = None
             if entry_price is not None:
@@ -697,6 +718,13 @@ class MeanReversionStrategy:
                         f"(tp={tp_pct_final:.3f}% / sl={sl_pct_final:.3f}%) — "
                         "structural exit likely degraded to ATR/static fallback"
                     )
+
+                if max_sl_pct > 0 and sl_pct_final is not None and sl_pct_final > max_sl_pct:
+                    helpers.emit_debug(
+                        f"MeanReversion: {symbol} — no signal (stop {sl_pct_final:.2f}% "
+                        f"> max_sl_pct {max_sl_pct:g}%)"
+                    )
+                    return None
 
             return StrategySignal(
                 direction="buy" if side == "long" else "sell",

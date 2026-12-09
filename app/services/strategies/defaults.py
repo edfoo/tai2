@@ -70,6 +70,9 @@ DEFAULT_MEAN_REVERSION: dict[str, Any] = {
     "atr_max_tp_mult": 4.0,
     "atr_min_sl_mult": 0.3,
     "atr_max_sl_mult": 3.0,
+    # Skip (don't clamp) when the anchored stop is too far: 0 = off.
+    "max_structural_sl_atr": 0.0,
+    "max_sl_pct": 0.0,
     "atr_tp_multiplier": 1.8,
     "atr_sl_multiplier": 1.0,
     "min_atr_pct": 1.0,
