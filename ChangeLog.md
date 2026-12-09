@@ -1,5 +1,8 @@
 # Change Log
 
+## 2026-12-09
+- **wick_rejection: optional `wake_min_candle_pct` wake-profile condition.** When set, the forming candle must already be up at least this % (the counterpart of `wake_max_candle_pct`). Not in the defaults, the UI or the saved config, so it is off and live WR behaviour is unchanged. Tests: `test_wick_rejection.py`.
+
 ## 2026-12-07
 - **mean_reversion: opt-in stop caps (`max_structural_sl_atr`, `max_sl_pct`, default 0 = off).** With the stop anchored below the entry, a long after a dump can anchor on a pivot far below (backtests: 11–22% stops on USELESS, ONE, AKE). `max_structural_sl_atr` skips the trade when the anchored stop is more than N × ATR from the entry, instead of `atr_max_sl_mult` clamping it inside the structure; `max_sl_pct` skips it when the final stop is more than X% away. STRATEGY card fields, sweep catalog entries. Tests: `test_strategies.py` (+2).
 - **spike_continuation: opt-in HTF trend direction (`require_htf_trend`, default off).** The HTF gate (`htf_regime_preference: trend`) only asked whether the HTF was trending, not which way, so SC could buy a 15m breakout in an HTF downtrend. With the option on, longs need HTF EMA50 > EMA200 and shorts EMA50 < EMA200 (as in trend_pullback); auto-disabled without HTF data. STRATEGY card switch, sweep catalog entry. Tests: `test_strategies.py` `TestSpikeContinuationHtfTrend` (+4).

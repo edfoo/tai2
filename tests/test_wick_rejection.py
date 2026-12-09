@@ -416,6 +416,11 @@ class TestWakeHelpers:
         off = {**d, "wake_max_candle_pct": None, "wake_max_base_volume_usd": None}
         assert wake_profile_fails(WakeProfile(**{**good.__dict__, "candle_pct": 9.0,
                                                  "base_volume_usd": 9e9}), off) == []
+        # wake_min_candle_pct: off unless set (not in the defaults).
+        assert "wake_min_candle_pct" not in d
+        assert wake_profile_fails(WakeProfile(**{**good.__dict__, "candle_pct": 1.0}),
+                                  {**d, "wake_min_candle_pct": 2.0}) == ["candle 1.00% < 2%"]
+        assert wake_profile_fails(good, {**d, "wake_min_candle_pct": 2.0}) == []
 
 
 class TestWakeFunnel:

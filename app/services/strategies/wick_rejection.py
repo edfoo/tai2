@@ -293,6 +293,7 @@ def wake_profile_fails(profile: WakeProfile, cfg: dict[str, Any]) -> list[str]:
     max_below = _f(cfg.get("wake_max_below_high_pct"))
     if max_below is not None and profile.below_high_pct > max_below:
         fails.append(f"below high {profile.below_high_pct:.2f}% > {max_below:g}%")
+    _min("wake_min_candle_pct", profile.candle_pct, "candle", "%")
     max_candle = _f(cfg.get("wake_max_candle_pct"))
     if max_candle is not None and profile.candle_pct >= max_candle:
         fails.append(f"candle +{profile.candle_pct:.2f}% >= {max_candle:g}%")
