@@ -1,5 +1,11 @@
 # Change Log
 
+## 2026-12-02
+- **Candle requests: one shared rate limit, wick_rejection first.** OKX allows 40 `/market/candles` requests per 2s per IP. The WR vol refresh at H:58:30 fetches 1H activity candles for ~160 coins on its 4 clients while the snapshot poller fetches on its 8; overnight 2026-12-01/02 that drew 302 "50011 Too Many Requests", 283 of them at :58:30–:58:49, and each refresh lost roughly 10–30 of its own activity fetches. A coin whose fetch was rejected was ranked on 24h features, so a coin pumping that hour could miss the vol list.
+  - New `app/services/rate_limiter.SlidingWindowRateLimiter` (sliding window with a priority lane). `MarketService._candle_rate_limiter` (36 per 2s: `CANDLE_RATE_LIMIT_CALLS`, `CANDLE_RATE_LIMIT_PERIOD_SECONDS`) is shared by both candle pools; `_request_ohlcv` waits for a slot before sending. Requests inside `_wr_candle_priority` (vol refresh, 1H refresh, 1m candles) go first; the poller waits while any is queued.
+  - The vol refresh's activity fetches (`_fetch_recent_activity(include_forming=True)`) retry like the trigger's (`WR_CANDLE_RETRIES`), for rejections caused by anything else on the IP.
+  - Tests: `tests/test_candle_rate_limit.py` (10), incl. a burst against a fake exchange with OKX-style limits (rejections without the limiter, none with it).
+
 ## 2026-12-01
 - **Fill reconciler: settle each entry with its whole close order, once, after the entry; reconcile TP/SL-triggered closes.** Three bugs in `_reconcile_fills` (realised PnL on `executed_trades` rows):
   - Closes triggered by a TP/SL algo carry OKX's client id `O<digits>`, which was classed as manual, so a WR trade closed by its attached TP/SL never got a PnL (KITE, CAP, VANA, CXMT, RIVER, ASTS since 2026-11-30). `_is_manual_close_client_order_id` now treats `O<digits>` like an empty id: ambiguous, matched by symbol + side + time.

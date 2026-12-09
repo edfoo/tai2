@@ -68,7 +68,7 @@ uv run pytest
 ```
 - `pytest-xdist` runs with `-n auto` by default (see `pyproject.toml`); the suite takes ~15s.
 - Tests marked `network` hit live services and are skipped by default.
-- All tests must pass (1150 passing, 0 pre-existing failures as of 2026-12-01). Any failure is a regression.
+- All tests must pass (1160 passing, 0 pre-existing failures as of 2026-12-02). Any failure is a regression.
 
 ---
 
@@ -202,6 +202,7 @@ Parity is a core design rule: logic is written **once** and shared, never mirror
 - Trade tape: `okx_metrics.fetch_trade_history_records` pages `/market/history-trades` by timestamp (`type=2`; `after` is exclusive, many trades share a millisecond → cursor `oldest + 1`, dedupe by `tradeId`).
 - Backtest history: OKX `/market/candles` only serves the newest 1,440 candles; `HistoricalDataFetcher._fetch_range` continues on `/market/history-candles` for older data. Never page historical ranges on the recent endpoint alone.
 - Live per-timeframe candles live in `_latest_ohlcv_tf[(symbol, bar)]` — pass `cache_key=(symbol, bar)` to `_fetch_ohlcv_bar`.
+- Every live candle request goes through `_request_ohlcv`, which waits on the shared `_candle_rate_limiter` (36 per 2s, under OKX's 40 per IP); wick_rejection trigger fetches (`_wr_candle_priority`) go first. Don't call `get_candlesticks` directly.
 
 Covered by `tests/test_live_backtest_parity.py` (incl. wick_rejection decision — TP/SL, leverage, margin, exit params — and exit-timing parity) and `tests/test_forming_candle.py` — extend them when touching any of the above.
 
