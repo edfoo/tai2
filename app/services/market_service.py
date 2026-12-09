@@ -34,6 +34,7 @@ from app.db.postgres import (
 )
 from app.lib.volume_profile import value_area
 from app.models.trade import ExecutedTrade
+from app.services.rate_limiter import SlidingWindowRateLimiter
 from app.services.launcher_tp_sl import resolve_launcher_tp_sl, snapshot_equity, strategy_exit_params
 from app.services.screener import (
     activity_fetch_symbols,
@@ -259,6 +260,14 @@ class MarketService:
     # refresh, 1H refresh and 1m candles seconds before the close).  Sharing
     # the main pool, those calls queued behind the poller for 30-40s.
     WR_CANDLE_CLIENT_POOL_SIZE = 4
+    # OKX allows 40 /market/candles requests per 2s per IP.  Both candle pools
+    # (12 clients) firing at once went far over it: the WR vol refresh at
+    # H:58:30 (~160 activity fetches) on top of the poller drew ~30 "50011
+    # Too Many Requests" per hour, and a coin whose activity fetch was
+    # rejected was scored on 24h features (could miss the vol list).  Every
+    # candle request now waits for a slot under this cap, the trigger's first.
+    CANDLE_RATE_LIMIT_CALLS = 36
+    CANDLE_RATE_LIMIT_PERIOD_SECONDS = 2.0
     # A rejected or empty candle fetch for the wick_rejection trigger is
     # retried (not after a timeout: 15s already runs past the close).  OKX
     # answers a rate-limited request with an error code and empty data, which
@@ -367,6 +376,10 @@ class MarketService:
         self._candle_pool: list[tuple[Any, asyncio.Semaphore]] = self._build_candle_pool()
         self._wr_candle_pool: list[tuple[Any, asyncio.Semaphore]] = self._build_candle_pool(
             self.WR_CANDLE_CLIENT_POOL_SIZE
+        )
+        # Shared by both pools (one IP); WR trigger fetches have priority.
+        self._candle_rate_limiter = SlidingWindowRateLimiter(
+            self.CANDLE_RATE_LIMIT_CALLS, self.CANDLE_RATE_LIMIT_PERIOD_SECONDS
         )
         # Long/short-ratio fetch pool: same pattern as the candle pool but
         # for TradingDataAPI clients, so the per-symbol L/S ratio calls
@@ -5968,6 +5981,10 @@ class MarketService:
         bars_needed = int(round(lookback_hours * 3_600_000 / max(1, tf_ms))) + 2
         limit = max(3, min(300, bars_needed))
 
+        # WR vol refresh: a rejected fetch would score the coin on 24h
+        # features, so it is retried like the trigger's own fetches.
+        retry_kw = {"retries": self.WR_CANDLE_RETRIES} if include_forming else {}
+
         async def _one(c: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
             symbol = c["symbol"]
             key = (symbol, bar)
@@ -5980,6 +5997,7 @@ class MarketService:
                 bar,
                 self._screener_activity_candles.setdefault(bar, {}),
                 limit=limit,
+                **retry_kw,
             )
             if not rows:
                 return symbol, None
@@ -7298,6 +7316,9 @@ class MarketService:
                 sem, candle_api.get_candlesticks, instId=symbol, bar=bar, limit=limit
             )
         try:
+            limiter = getattr(self, "_candle_rate_limiter", None)
+            if limiter is not None:
+                await limiter.acquire(priority=_WR_CANDLE_PRIORITY.get())
             response = await asyncio.wait_for(call, timeout=15.0)
         except asyncio.TimeoutError:
             logger.warning("OHLCV fetch timed out for %s (%s) (15s)", symbol, bar)
