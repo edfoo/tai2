@@ -38,6 +38,8 @@ _NON_SWEEP_KEYS = {
     "entry_seconds_before_close",
     "ws_price_max_age_seconds",
     "momentum_eval_interval_seconds",
+    # wick_rejection live-only research log (never trades).
+    "shadow_reentry_enabled",
 }
 
 

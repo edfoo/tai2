@@ -476,6 +476,9 @@ DEFAULT_WICK_REJECTION: dict[str, Any] = {
     "emergency_stop_unit": "margin",   # price | margin
     "max_hold_minutes": 60,            # 0 = off
     "reentry_cooldown_minutes": 55,
+    # Research: after a stop-out, log (never trade) the price a re-short would
+    # get at the next trigger in the same hour -> logs/wr_shadow.jsonl.
+    "shadow_reentry_enabled": True,
     # Risk / sizing
     "leverage": 5,
     "margin_mode": "fixed_usdt",       # fixed_usdt | pct_equity

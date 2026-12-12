@@ -238,6 +238,7 @@ class WickRejectionTrigger:
                     self._log(result.summary())
                     if result.no_signal:
                         self._log(result.no_signal_report())
+                await self._fire_shadow()
                 # Step past the trigger second so the next target is next hour.
                 await self._sleep(1.0)
             except asyncio.CancelledError:
@@ -245,6 +246,17 @@ class WickRejectionTrigger:
             except Exception as exc:  # pragma: no cover - defensive
                 logger.exception("Wick rejection trigger cycle failed: %s", exc)
                 await self._sleep(5.0)
+
+    async def _fire_shadow(self) -> None:
+        """Log shadow re-entries for this hour's stop-outs (never trades)."""
+        ms = getattr(self._app.state, "market_service", None)
+        fire = getattr(ms, "fire_wr_shadow_reentries", None)
+        if fire is None:
+            return
+        try:
+            await fire()
+        except Exception as exc:  # pragma: no cover - research hook
+            logger.warning("WR shadow re-entry failed: %s", exc)
 
     # ── Status (LIVE page) ──────────────────────────────────────────────
 

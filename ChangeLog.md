@@ -1,5 +1,8 @@
 # Change Log
 
+## 2026-12-12
+- **wick_rejection: shadow re-entry after a stop-out (log only, never trades).** Research for "re-short at the end of the stop hour" (offline sim on 160 trades: TP 5%/SL 3% +48 over 31 stop-outs, but every 90% CI includes 0). When a WR position closes with price beyond the entry, `MarketService` keeps it pending; after the next WR trigger in the same hour the trigger records the price a re-short would get to `logs/wr_shadow.jsonl` and logs `WR shadow re-entry (log only): ...`. A stop-out after its hour's trigger is dropped. New config key `shadow_reentry_enabled` (default on, not in the UI or sweeps). New module `app/services/wr_shadow.py`. Tests: `tests/test_wr_shadow.py` (+5).
+
 ## 2026-12-09
 - **Tests never reach the live Postgres or Redis.** `.env` on the live checkout points at the production database, and execution paths under test open the pool lazily from it, so every test run on master since September wrote fake rows into `executed_trades` (TEST-USDT-SWAP, and BTC-USDT-SWAP at 0.03; zero PnL/fees). New `tests/conftest.py` blanks `DATABASE_URL`/`REDIS_URL` and makes `asyncpg.create_pool`/`connect` and `redis.asyncio.from_url` raise for every test. The 2,306 fake rows were removed from the live table (backup kept outside the repo); 265 real trades remain.
 - **`scripts/run_wr_backtest.py`:** wick_rejection backtest with the live settings (read-only from Postgres, or a `--settings` snapshot), `--overrides` for the WR config, 1H base + 1m eval; writes `trades.csv`, `summary.json`, `run_config.json`. Reproduces the Nov 9–25 reference run exactly (51 trades, +101.00).

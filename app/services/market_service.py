@@ -46,6 +46,7 @@ from app.services.screener import (
     timeframe_to_ms,
     universe_for_strategy,
 )
+from app.services import wr_shadow
 from app.services.trade_management_rules import (
     StrategyExitParams,
     compute_breakeven_sl,
@@ -541,6 +542,8 @@ class MarketService:
         # strategy exits (_closed_exit_block).
         self._closed_exit_block_cache: dict[tuple[str, str], tuple[tuple, dict[str, Any]]] = {}
         self._reentry_cooldown_until: dict[str, float] = {}
+        # wick_rejection shadow re-entries pending for this hour (log only).
+        self._wr_shadow_pending: dict[str, dict[str, Any]] = {}
         # Debounce state: consecutive polls where the whole positions list was
         # empty (transient OKX API/WS hiccup) — used to avoid wiping all
         # trade-mgmt state on a single empty snapshot.
@@ -4432,10 +4435,77 @@ class MarketService:
             if _sym not in active_symbols:
                 self._emit_debug(f"Launcher: {strat_key} no longer in positions — clearing tracking")
                 self._launcher_in_position.pop(strat_key, None)
+                if _parts[0] == "wick_rejection":
+                    try:
+                        await self._note_wr_shadow_close(_sym)
+                    except Exception as exc:  # research hook must never block tracking
+                        self._emit_debug(f"WR shadow: {_sym} close check failed: {exc}")
                 # Clear trade-management state and start re-entry cooldown.
                 self._clear_trade_mgmt_state(_sym, reason="position_closed")
 
         self._launcher_had_positions = bool(active_symbols)
+
+    def _wr_shadow_enabled(self) -> bool:
+        from app.services.strategies.defaults import merged_config
+
+        strat = (self._launcher_config.get("strategies") or {}).get("wick_rejection")
+        return bool(merged_config(strat, "wick_rejection").get("shadow_reentry_enabled"))
+
+    async def _note_wr_shadow_close(self, symbol: str) -> None:
+        """Keep a closed wick_rejection stop-out pending for a shadow re-entry."""
+        if not self._wr_shadow_enabled():
+            return
+        state = self._trade_mgmt_state.get(symbol.upper()) or {}
+        entry = self._extract_float(state.get("entry_price"))
+        side = str(state.get("side") or "short")
+        price, _src, _age = await self.fetch_trigger_price(symbol, max_age_seconds=10.0)
+        if not wr_shadow.is_stop_out(side, entry, price):
+            return
+        now = time.time()
+        self._wr_shadow_pending[symbol.upper()] = {
+            "symbol": symbol.upper(),
+            "side": side,
+            "orig_entry": entry,
+            "orig_sl": self._extract_float(state.get("sl_price")),
+            "orig_entry_ts": state.get("entry_ts"),
+            "stop_detected_ts": now,
+            "stop_price_seen": price,
+            "hour": int(now // 3600),
+        }
+        self._emit_debug(
+            f"WR shadow: {symbol} stopped out (entry {entry:g}, price {price:g}) — "
+            f"shadow re-entry pending at the next trigger this hour"
+        )
+
+    async def fire_wr_shadow_reentries(self) -> list[dict[str, Any]]:
+        """Record a shadow re-short for each stop-out pending this hour (no orders)."""
+        if not self._wr_shadow_pending:
+            return []
+        now = time.time()
+        hour = int(now // 3600)
+        rows: list[dict[str, Any]] = []
+        for sym, pend in list(self._wr_shadow_pending.items()):
+            self._wr_shadow_pending.pop(sym, None)
+            if pend.get("hour") != hour:
+                self._emit_debug(f"WR shadow: {sym} stop-out came after its hour's trigger — no shadow re-entry")
+                continue
+            price, src, age = await self.fetch_trigger_price(sym, max_age_seconds=5.0)
+            if not price:
+                self._emit_debug(f"WR shadow: {sym} no price ({src}) — no shadow re-entry")
+                continue
+            row = {**pend, "reentry_ts": now, "reentry_price": price, "price_source": src}
+            row.pop("hour", None)
+            try:
+                wr_shadow.record(row)
+            except Exception as exc:  # pragma: no cover - disk safety
+                self._emit_debug(f"WR shadow: could not write log: {exc}")
+            rows.append(row)
+            orig = pend.get("orig_entry") or 0.0
+            self._emit_debug(
+                f"WR shadow re-entry (log only): {sym} SELL @ {price:g} "
+                f"({(price / orig - 1) * 100 if orig else 0:+.1f}% vs orig entry {orig:g})"
+            )
+        return rows
 
     async def _launcher_open_position(
         self,
