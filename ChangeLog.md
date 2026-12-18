@@ -1,5 +1,8 @@
 # Change Log
 
+## 2026-12-18
+- **Fix: OKX position-tier checks compared base tokens with contracts.** OKX tier `minSz`/`maxSz` (and position `pos`) are in contracts, but `_apply_tier_margin_guard`, the isolated-margin top-up (`_ensure_isolated_margin_buffer`) and the isolated-wallet check compared them with the order size in base tokens. For coins with a large `ctVal` the order matched no tier and was clipped to the top tier's `maxSz` read as base tokens: a WR FLOKI short (ctVal 100000) sized at $375 went out as 10 contracts ($15, ~$7.5 margin at 2x) on 2026-12-16. Sizes are now converted to contracts for tier selection and clipping (clip converted back to base tokens), and tier max notional is `maxSz × ctVal × price`. No change for `ctVal = 1`. Tests: `tests/test_tier_margin_units.py` (+3).
+
 ## 2026-12-12
 - **wick_rejection: shadow re-entry after a stop-out (log only, never trades).** Research for "re-short at the end of the stop hour" (offline sim on 160 trades: TP 5%/SL 3% +48 over 31 stop-outs, but every 90% CI includes 0). When a WR position closes with price beyond the entry, `MarketService` keeps it pending; after the next WR trigger in the same hour the trigger records the price a re-short would get to `logs/wr_shadow.jsonl` and logs `WR shadow re-entry (log only): ...`. A stop-out after its hour's trigger is dropped. New config key `shadow_reentry_enabled` (default on, not in the UI or sweeps). New module `app/services/wr_shadow.py`. Tests: `tests/test_wr_shadow.py` (+5).
 

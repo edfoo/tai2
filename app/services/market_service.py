@@ -7018,7 +7018,12 @@ class MarketService:
         tiers = await self._get_position_tiers(symbol, trade_mode)
         if not tiers or last_price is None or last_price <= 0:
             return {"size": additional_size}
-        resulting_size = max(0.0, existing_side_size) + max(0.0, additional_size)
+        # OKX tier minSz/maxSz and position ``pos`` are in contracts;
+        # ``additional_size`` is in base tokens.  Compare in contracts.
+        ct_val = self._contract_value(symbol)
+        existing_ct = max(0.0, existing_side_size)
+        additional_ct = max(0.0, additional_size) / ct_val
+        resulting_size = existing_ct + additional_ct
         tier = self._select_position_tier(tiers, resulting_size)
         if not tier:
             return {"size": additional_size}
@@ -7032,14 +7037,14 @@ class MarketService:
         tier_max_size = self._extract_float(tier.get("maxSz"))
         tier_max_notional = None
         if tier_max_size and tier_max_size > 0:
-            tier_max_notional = tier_max_size * last_price
+            tier_max_notional = tier_max_size * ct_val * last_price
         final_size = additional_size
         clipped = False
         blocked = False
         if tier_max_size and tier_max_size > 0:
-            max_side_allowance = max(tier_max_size - max(0.0, existing_side_size), 0.0)
+            max_side_allowance = max(tier_max_size - existing_ct, 0.0)
             if resulting_size - 1e-9 > tier_max_size:
-                final_size = max_side_allowance
+                final_size = max_side_allowance * ct_val
                 clipped = True
                 if max_side_allowance <= 0:
                     blocked = True
@@ -9220,7 +9225,8 @@ class MarketService:
             tier_max_leverage: float | None = None
             tier_max_notional: float | None = None
             if tier_dataset:
-                resulting_size = max(0.0, existing_side_value) + max(0.0, current_size or 0.0)
+                # tiers + existing position in contracts, current_size in base tokens
+                resulting_size = max(0.0, existing_side_value) + max(0.0, current_size or 0.0) / self._contract_value(symbol)
                 tier_metadata = self._select_position_tier(tier_dataset, resulting_size)
                 if tier_metadata:
                     tier_imr = self._extract_float(tier_metadata.get("imr"))
@@ -9238,7 +9244,7 @@ class MarketService:
                         and price_value
                         and price_value > 0
                     ):
-                        tier_max_notional = tier_max_size * price_value
+                        tier_max_notional = tier_max_size * self._contract_value(symbol) * price_value
             amount = self._estimate_isolated_margin_requirement(
                 size=current_size,
                 price=last_price,
@@ -10727,7 +10733,8 @@ class MarketService:
                     tier_entries = await self._get_position_tiers(symbol, trade_mode)
                     tier_pool = tier_entries or []
                     if tier_pool:
-                        resulting_size = max(0.0, side_sizes.get(desired_pos_side, 0.0)) + max(0.0, raw_size)
+                        # tiers + side_sizes in contracts, raw_size in base tokens
+                        resulting_size = max(0.0, side_sizes.get(desired_pos_side, 0.0)) + max(0.0, raw_size) / self._contract_value(symbol)
                         tier_meta = self._select_position_tier(tier_pool, resulting_size)
                         if tier_meta:
                             tier_imr_for_check = self._extract_float(tier_meta.get("imr"))
@@ -10740,7 +10747,7 @@ class MarketService:
                                 tier_imr_for_check = 1.0 / tier_max_leverage
                             tier_max_size = self._extract_float(tier_meta.get("maxSz"))
                             if tier_max_size and tier_max_size > 0:
-                                tier_max_notional_for_check = tier_max_size * last_price
+                                tier_max_notional_for_check = tier_max_size * self._contract_value(symbol) * last_price
                 required_isolated_margin = self._estimate_isolated_margin_requirement(
                     size=raw_size,
                     price=last_price,
