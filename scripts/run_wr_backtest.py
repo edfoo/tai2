@@ -25,8 +25,12 @@ Options:
     --capital 160         starting equity, USDT
     --slip-bps 5          fixed slippage, basis points
 
+Output: ``pnl`` per trade and ``net_pnl`` in the summary are net of fees and
+funding (``gross_pnl`` = price PnL incl. slippage; ``funding`` = amount paid,
+positive is a cost).  Before 2026-12-18 ``pnl``/``net_pnl`` were gross.
+
 Reference (Nov 9–25 2026, settings of 2026-12-07): 51 trades, 84.3% win,
-net +101.00, 43 TP / 8 SL.
+net +83.47 (gross +101.00, fees 12.65, funding 4.88), 43 TP / 8 SL.
 """
 
 from __future__ import annotations
@@ -89,7 +93,7 @@ def write_results(res, out: Path) -> dict:
             "symbol": t.symbol, "side": t.direction,
             "entry_utc": datetime.fromtimestamp(t.entry_ts / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M"),
             "entry": t.entry_price, "close": t.close_price, "reason": t.close_reason,
-            "size": t.size, "pnl": round(t.pnl, 4),
+            "size": t.size, "pnl": round(t.net_pnl, 4), "gross_pnl": round(t.pnl, 4),
             "fees": round(t.entry_fee + t.exit_fee, 4), "funding": round(t.funding, 4),
             "hold_min": round(((t.close_ts or t.entry_ts) - t.entry_ts) / 60000.0, 1),
             "tp": t.tp_price, "sl": t.sl_price, "risk_pct": getattr(t, "initial_risk_pct", None),
@@ -106,6 +110,7 @@ def write_results(res, out: Path) -> dict:
         "trades": len(rows),
         "win_rate": round(sum(p > 0 for p in pnl) / len(pnl) * 100, 1) if pnl else None,
         "net_pnl": round(sum(pnl), 2),
+        "gross_pnl": round(sum(r["gross_pnl"] for r in rows), 2),
         "fees": round(sum(r["fees"] for r in rows), 2),
         "funding": round(sum(r["funding"] for r in rows), 2),
         "reasons": {k: sum(r["reason"] == k for r in rows) for k in sorted({r["reason"] for r in rows})},

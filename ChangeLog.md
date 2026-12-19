@@ -1,5 +1,8 @@
 # Change Log
 
+## 2026-12-19
+- **`scripts/run_wr_backtest.py` reports net PnL.** The `pnl` column and `summary.net_pnl` were the price PnL before fees and funding (fees and funding were only listed beside them), so every WR backtest "net" was overstated: 294 trades Sep 22–Dec 18 reported +310, real +216. `pnl`/`net_pnl` are now net of fees and funding; new `gross_pnl` column and summary field keep the old figure. Nov 9–25 reference: net +83.47 (gross +101.00).
+
 ## 2026-12-18
 - **Fix: OKX position-tier checks compared base tokens with contracts.** OKX tier `minSz`/`maxSz` (and position `pos`) are in contracts, but `_apply_tier_margin_guard`, the isolated-margin top-up (`_ensure_isolated_margin_buffer`) and the isolated-wallet check compared them with the order size in base tokens. For coins with a large `ctVal` the order matched no tier and was clipped to the top tier's `maxSz` read as base tokens: a WR FLOKI short (ctVal 100000) sized at $375 went out as 10 contracts ($15, ~$7.5 margin at 2x) on 2026-12-16. Sizes are now converted to contracts for tier selection and clipping (clip converted back to base tokens), and tier max notional is `maxSz × ctVal × price`. No change for `ctVal = 1`. Tests: `tests/test_tier_margin_units.py` (+3).
 
