@@ -378,3 +378,59 @@ def test_closes_pair_with_entries_oldest_first(monkeypatch: pytest.MonkeyPatch) 
 def test_manual_close_is_still_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
     manual = _close_fill("9", "1.0", "-0.01", clordid="my-manual-order")
     assert _reconcile(monkeypatch, [manual], [NBIS_ROW]) == []
+
+
+# ── 5. Bot share of a position joined by a manual order ───────────────────────
+
+OPN_ENTRY_TS = datetime(2026, 12, 11, 9, 59, 29, tzinfo=timezone.utc)
+OPN_ENTRY_MS = int(OPN_ENTRY_TS.timestamp() * 1000)
+OPN_ROW = {"id": "opn", "symbol": "OPN-USDT-SWAP", "timestamp": OPN_ENTRY_TS,
+           "okx_order_id": "4176881487067787265"}
+
+
+def _opn_fill(fill_id: str, side: str, sz: str, pnl: str, fee: str, *, ord_id: str,
+              clordid: str, ts_ms: int) -> dict[str, Any]:
+    return {"instId": "OPN-USDT-SWAP", "side": side, "fillId": fill_id, "tradeId": fill_id,
+            "ordId": ord_id, "clOrdId": clordid, "fillSz": sz, "pnl": pnl, "fee": fee,
+            "ts": str(ts_ms)}
+
+
+def _opn_fills(manual_sz: str = "6016", close_sz: tuple[str, str] = ("2246", "3806"),
+               close_pnl: tuple[str, str] = ("7.5646", "12.54")) -> list[dict[str, Any]]:
+    """Live 2026-12-11: bot entry 36 ct, manual add 6016 ct, manual TP closes 6052 ct."""
+    close_ms = OPN_ENTRY_MS + 70 * 60_000
+    return [
+        _opn_fill("c2", "buy", close_sz[1], close_pnl[1], "-0.5276", ord_id="4177022318307225601",
+                  clordid="O4177022318251669504", ts_ms=close_ms),
+        _opn_fill("c1", "buy", close_sz[0], close_pnl[0], "-0.3115", ord_id="4177022318307225601",
+                  clordid="O4177022318251669504", ts_ms=close_ms),
+        _opn_fill("m1", "sell", manual_sz, "0", "-0.8446", ord_id="4176966579026964482",
+                  clordid="", ts_ms=OPN_ENTRY_MS + 42 * 60_000),
+        _opn_fill("e1", "sell", "36", "0", "-0.005067", ord_id="4176881487067787265",
+                  clordid="tai217969831678711dd9b7", ts_ms=OPN_ENTRY_MS - 1000),
+    ]
+
+
+def test_close_of_shared_position_keeps_only_bot_share(monkeypatch: pytest.MonkeyPatch) -> None:
+    updates = _reconcile(monkeypatch, _opn_fills(), [OPN_ROW])
+    assert len(updates) == 1
+    share = 36 / 6052
+    assert updates[0]["trade_id"] == "opn"
+    assert updates[0]["pnl"] == pytest.approx((7.5646 + 12.54) * share)
+    assert updates[0]["fee"] == pytest.approx((0.3115 + 0.5276) * share)
+
+
+def test_close_no_larger_than_entry_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bot's own full close (or a partial one) keeps OKX's PnL as is."""
+    fills = [f for f in _opn_fills(close_sz=("20", "16"), close_pnl=("0.08", "0.06"))
+             if f["fillId"] != "m1"]
+    updates = _reconcile(monkeypatch, fills, [OPN_ROW])
+    assert updates[0]["pnl"] == pytest.approx(0.14)
+    assert updates[0]["fee"] == pytest.approx(0.3115 + 0.5276)
+
+
+def test_unknown_entry_size_keeps_okx_pnl(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Entry fills outside the fetched window: no basis to split, keep the old behaviour."""
+    fills = [f for f in _opn_fills() if f["fillId"] != "e1"]
+    updates = _reconcile(monkeypatch, fills, [OPN_ROW])
+    assert updates[0]["pnl"] == pytest.approx(7.5646 + 12.54)

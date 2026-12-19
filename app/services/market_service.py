@@ -14002,6 +14002,9 @@ class MarketService:
         # the previous day's −1.02).  Now a close order is matched as a whole,
         # only to an entry opened before it, and never twice.
         groups: dict[str, dict[str, Any]] = {}
+        # Contracts filled per entry order (pnl=0 fills), so a close larger
+        # than the bot's own entry can be cut down to the bot's share below.
+        entry_contracts: dict[str, float] = {}
         for fill in fills:
             raw_pnl = fill.get("pnl") or fill.get("fillPnl") or "0"
             try:
@@ -14010,6 +14013,10 @@ class MarketService:
                 continue
             if pnl_value == 0.0:
                 # Entry fills always have pnl=0; nothing to record yet.
+                entry_ord = str(fill.get("ordId") or "").strip()
+                entry_sz = self._extract_float(fill.get("fillSz"))
+                if entry_ord and entry_sz:
+                    entry_contracts[entry_ord] = entry_contracts.get(entry_ord, 0.0) + entry_sz
                 continue
 
             inst_id = str(fill.get("instId") or "").upper()
@@ -14062,9 +14069,10 @@ class MarketService:
             group = groups.setdefault(
                 key,
                 {"inst_id": inst_id, "side": fill_side, "pnl": 0.0, "fee": None,
-                 "fill_ids": [], "ts": None},
+                 "fill_ids": [], "ts": None, "sz": 0.0},
             )
             group["pnl"] += pnl_value
+            group["sz"] += self._extract_float(fill.get("fillSz")) or 0.0
             if fee_value is not None:
                 group["fee"] = (group["fee"] or 0.0) + fee_value
             if fill_id:
@@ -14118,18 +14126,40 @@ class MarketService:
             target = candidates[0]
             # Lowest fill id of the close order marks the row as reconciled.
             marker = min(group["fill_ids"], key=lambda f: (len(f), f)) if group["fill_ids"] else None
+            # ── Bot share of a shared position ───────────────────────────
+            # A manual order on the same symbol and side joins the bot's OKX
+            # position, and one close (often an algo TP, whose O<digits> id
+            # cannot be told apart) then settles all of it.  OPN 2026-12-11:
+            # bot entry 36 contracts, manual add 6016, one TP closed 6052 and
+            # the bot row got the whole +20.10.  Keep only the bot's share,
+            # pro rata by contracts (entry from the row's own order fills).
+            row_pnl = group["pnl"]
+            row_fee = group["fee"]
+            bot_ct = entry_contracts.get(str(target.get("okx_order_id") or "").strip())
+            close_ct = group["sz"]
+            share_note = ""
+            if bot_ct and close_ct > bot_ct * (1.0 + 1e-9):
+                share = bot_ct / close_ct
+                row_pnl = group["pnl"] * share
+                if row_fee is not None:
+                    row_fee = row_fee * share
+                share_note = (
+                    f", bot share {bot_ct:g}/{close_ct:g} contracts of "
+                    f"{group['pnl']:+.4f} USDT"
+                )
             try:
                 await update_trade_pnl(
                     trade_id=target["id"],
-                    pnl=group["pnl"],
-                    fee=group["fee"],
+                    pnl=row_pnl,
+                    fee=row_fee,
                     okx_fill_id=marker,
                 )
                 reconciled += 1
                 used_fill_ids.update(group["fill_ids"])
                 self._emit_debug(
-                    f"Reconciled PnL for {inst_id}: {group['pnl']:+.4f} USDT "
-                    f"({len(group['fill_ids'])} fill(s), first {marker}, trade {target['id']})"
+                    f"Reconciled PnL for {inst_id}: {row_pnl:+.4f} USDT "
+                    f"({len(group['fill_ids'])} fill(s), first {marker}, trade {target['id']}"
+                    f"{share_note})"
                 )
             except Exception as exc:  # pragma: no cover - best-effort
                 logger.warning("Failed to update trade PnL for %s: %s", inst_id, exc)

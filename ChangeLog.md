@@ -1,6 +1,7 @@
 # Change Log
 
 ## 2026-12-19
+- **Fill reconciler records only the bot's share of a shared position.** A manual order on the same symbol and side joins the bot's OKX position, and one close (often an algo TP, whose `O<digits>` id can't be told apart from the bot's own TP) settles all of it, so the bot's entry row got the manual trade's PnL: OPN 2026-12-11, bot entry 36 contracts, manual add 6016, one TP closed 6052, row recorded +20.10 (bot share ≈ +0.12). When a close order is larger than the bot entry's own filled contracts (from the entry order's fills in the fetched window), `_reconcile_fills` now scales PnL and fee by `bot contracts / close contracts`. Closes no larger than the entry, and entries whose fills are outside the window, are unchanged. Tests: `tests/test_fill_reconciliation.py` (+3).
 - **`scripts/run_wr_backtest.py` reports net PnL.** The `pnl` column and `summary.net_pnl` were the price PnL before fees and funding (fees and funding were only listed beside them), so every WR backtest "net" was overstated: 294 trades Sep 22–Dec 18 reported +310, real +216. `pnl`/`net_pnl` are now net of fees and funding; new `gross_pnl` column and summary field keep the old figure. Nov 9–25 reference: net +83.47 (gross +101.00).
 
 ## 2026-12-18
