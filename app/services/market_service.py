@@ -450,6 +450,12 @@ class MarketService:
         self._latest_execution_limits: dict[str, dict[str, Any]] = {}
         self._last_margin_guidance: dict[str, dict[str, Any]] = {}
         self._isolated_leverage_cache: dict[str, float] = {}
+        # Account position mode learned from set-leverage: True once OKX
+        # rejects posSide="net" and accepts a directional one (hedge mode).
+        # Positions only reveal it while one is open, so without this every
+        # first entry on a symbol paid a rejected "net" call first.
+        self._account_hedge_mode: bool | None = None
+        self._leverage_complement_tasks: set[asyncio.Task[Any]] = set()
         self._missing_isolated_wallet_symbols: set[str] = set()
         self._position_tiers: dict[str, dict[str, Any]] = {}
         self._subscribed_symbols: set[str] = set()
@@ -13309,7 +13315,11 @@ class MarketService:
         if not target_leverage or target_leverage <= 0:
             return
         target_leverage = max(1.0, float(target_leverage))
-        if dual_side_mode and pos_side and pos_side.lower() in {"long", "short"}:
+        directional = bool(pos_side and pos_side.lower() in {"long", "short"})
+        if dual_side_mode and directional:
+            self._account_hedge_mode = True
+        if directional and (dual_side_mode or self._account_hedge_mode):
+            assert pos_side is not None
             pos_designator = pos_side.lower()
         else:
             pos_designator = "net"
@@ -13376,29 +13386,12 @@ class MarketService:
                     )
                     return
                 if _leverage_ok(retry_resp):
+                    self._account_hedge_mode = True
                     self._isolated_leverage_cache[retry_cache_key] = target_leverage
                     # Also record under the original cache key so subsequent calls
                     # with pos_designator="net" don't retry the rejected call.
                     self._isolated_leverage_cache[cache_key] = target_leverage
-                    # Also set leverage for the OPPOSITE direction so the account
-                    # is fully configured for isolated hedge-mode trading.  OKX
-                    # tracks long/short leverage independently and having only one
-                    # side configured can cause order rejections on some accounts.
-                    opposite = "short" if retry_designator == "long" else "long"
-                    opp_cache_key = self._leverage_cache_key(symbol, opposite)
-                    if self._isolated_leverage_cache.get(opp_cache_key) is None:
-                        opp_payload = dict(retry_payload)
-                        opp_payload["posSide"] = opposite
-                        try:
-                            opp_resp = await self._guarded_to_thread(self._trade_api_sem, setter, **opp_payload)
-                            if _leverage_ok(opp_resp):
-                                self._isolated_leverage_cache[opp_cache_key] = target_leverage
-                                self._emit_debug(
-                                    f"Set leverage for {symbol} ({opposite}) -> {target_leverage:.2f}x "
-                                    f"(hedge-mode complement)"
-                                )
-                        except Exception:  # pragma: no cover - best-effort
-                            pass
+                    self._schedule_leverage_complement(symbol, retry_payload, target_leverage)
                 else:
                     self._emit_debug(
                         f"set-leverage rejected for {symbol} ({retry_designator}): {retry_resp}"
@@ -13414,6 +13407,10 @@ class MarketService:
                         },
                     )
             else:
+                if pos_designator != "net" and not dual_side_mode:
+                    # Learned hedge mode no longer holds (account switched?):
+                    # start over with "net" next time.
+                    self._account_hedge_mode = None
                 self._emit_debug(f"set-leverage rejected for {symbol} ({pos_designator}): {resp}")
                 self._record_execution_feedback(
                     symbol,
@@ -13424,6 +13421,58 @@ class MarketService:
             return
 
         self._isolated_leverage_cache[cache_key] = target_leverage
+        if pos_designator == "net":
+            self._account_hedge_mode = False
+        else:
+            self._schedule_leverage_complement(symbol, payload, target_leverage)
+
+    # Delay before the opposite-side leverage call, so the entry order (which
+    # waits on the same trade-API semaphore) goes out first.
+    LEVERAGE_COMPLEMENT_DELAY_SECONDS = 3.0
+
+    def _schedule_leverage_complement(
+        self, symbol: str, payload: dict[str, Any], target_leverage: float
+    ) -> None:
+        """Set the OPPOSITE hedge-mode side's leverage in the background.
+
+        OKX tracks long/short leverage separately; configuring both keeps the
+        symbol consistent for a later opposite-side entry.  It used to run
+        before the entry order and cost ~1 s of entry latency (0G 2026-12-20:
+        signal 0.07861, fill 0.07817 three seconds later), so it now runs a
+        few seconds after, off the order path.  Best-effort.
+        """
+        side = str(payload.get("posSide") or "").lower()
+        if side not in {"long", "short"}:
+            return
+        opposite = "short" if side == "long" else "long"
+        opp_cache_key = self._leverage_cache_key(symbol, opposite)
+        if self._isolated_leverage_cache.get(opp_cache_key) is not None:
+            return
+        setter = getattr(self._account_api, "set_leverage", None)
+        if setter is None:
+            return
+        opp_payload = dict(payload)
+        opp_payload["posSide"] = opposite
+
+        async def _run() -> None:
+            await asyncio.sleep(self.LEVERAGE_COMPLEMENT_DELAY_SECONDS)
+            try:
+                resp = await self._guarded_to_thread(self._trade_api_sem, setter, **opp_payload)
+            except Exception:  # pragma: no cover - best-effort
+                return
+            if isinstance(resp, dict) and str(resp.get("code", "1")) == "0":
+                self._isolated_leverage_cache[opp_cache_key] = target_leverage
+                self._emit_debug(
+                    f"Set leverage for {symbol} ({opposite}) -> {target_leverage:.2f}x "
+                    f"(hedge-mode complement)"
+                )
+
+        try:
+            task = asyncio.get_running_loop().create_task(_run())
+        except RuntimeError:  # pragma: no cover - no loop (sync caller)
+            return
+        self._leverage_complement_tasks.add(task)
+        task.add_done_callback(self._leverage_complement_tasks.discard)
 
     async def _ensure_cross_leverage_setting(
         self,
