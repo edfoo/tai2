@@ -1,0 +1,14 @@
+{
+ "error": null,
+ "trades": 67,
+ "win_rate": 79.1,
+ "net_pnl": 81.83,
+ "fees": 16.66,
+ "funding": -0.66,
+ "reasons": {
+  "end_of_data": 1,
+  "sl": 13,
+  "tp": 53
+ },
+ "duration_s": 26194.6
+}

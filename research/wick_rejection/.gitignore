@@ -1,0 +1,6 @@
+# Re-downloadable caches (public OKX candles / trade tape / funding), ~77 MB.
+# Note: OKX keeps only ~3 months of trade tape, so tape/ is not fully re-fetchable.
+c1m/
+feat/
+fund/
+tape/
