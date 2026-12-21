@@ -479,6 +479,9 @@ DEFAULT_WICK_REJECTION: dict[str, Any] = {
     # Research: after a stop-out, log (never trade) the price a re-short would
     # get at the next trigger in the same hour -> logs/wr_shadow.jsonl.
     "shadow_reentry_enabled": True,
+    # Research: log (never trade) a second short via a sell limit 2% above
+    # the signal price while the position is open -> logs/wr_addon_shadow.jsonl.
+    "shadow_addon_enabled": True,
     # Risk / sizing
     "leverage": 5,
     "margin_mode": "fixed_usdt",       # fixed_usdt | pct_equity

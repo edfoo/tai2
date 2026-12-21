@@ -1,5 +1,8 @@
 # Change Log
 
+## 2026-12-21
+- **wick_rejection: add-on shadow log (log only, never trades).** Research for a second short via a sell limit 2% above the signal price while the WR position is open (offline test on 284 trades: add-on +270 with exits shared with the original, 90% CI +110..+436, but deeper drawdowns and double margin). Each WR entry (signal price, fill, TP/SL, add-on limit), the first touch of the limit while the position is open, and the close are appended to `logs/wr_addon_shadow.jsonl`; `scripts/score_wr_addon_shadow.py` scores the add-on on 1m candles for three exits (own 2%/5%, shared with the original, TP at the signal price). New config key `shadow_addon_enabled` (default on, not in the UI or sweeps); launcher decisions now carry `_signal_price`. Tests: `tests/test_wr_shadow.py` (+7).
+
 ## 2026-12-20
 - **Less latency before an entry order on hedge-mode accounts.** Hedge mode was only detected from open positions, so with none open every first entry on a symbol sent set-leverage with `posSide="net"` (rejected), retried with the order's side, then set the opposite side — three OKX calls (~1.4 s) before the order. 0G 2026-12-20: signal 0.07861, fill 0.07817 three seconds later, so the 2% TP (anchored on the signal price) captured 1.3%. `MarketService` now remembers hedge mode once OKX confirms it (`_account_hedge_mode`, reset if a directional call is later rejected) and sets the opposite side's leverage in the background a few seconds after the order (`_schedule_leverage_complement`). The first entry after a restart still pays the "net" probe once. Tests: `tests/test_leverage_hedge_mode.py` (+4).
 

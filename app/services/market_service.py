@@ -550,6 +550,8 @@ class MarketService:
         self._reentry_cooldown_until: dict[str, float] = {}
         # wick_rejection shadow re-entries pending for this hour (log only).
         self._wr_shadow_pending: dict[str, dict[str, Any]] = {}
+        # Add-on shadow (log only): open WR positions with their add-on limit.
+        self._wr_addon_pending: dict[str, dict[str, Any]] = {}
         # Debounce state: consecutive polls where the whole positions list was
         # empty (transient OKX API/WS hiccup) — used to avoid wiping all
         # trade-mgmt state on a single empty snapshot.
@@ -2778,6 +2780,8 @@ class MarketService:
                 continue
 
             side = state.get("side") or ("long" if pos_val > 0 else "short")
+            if symbol in self._wr_addon_pending:
+                self._check_wr_addon_touch(symbol, last_price)
             is_long = side == "long"
             if is_long:
                 pnl_pct = (last_price - entry_price) / entry_price * 100.0
@@ -4446,6 +4450,10 @@ class MarketService:
                         await self._note_wr_shadow_close(_sym)
                     except Exception as exc:  # research hook must never block tracking
                         self._emit_debug(f"WR shadow: {_sym} close check failed: {exc}")
+                    try:
+                        self._note_wr_addon_close(_sym)
+                    except Exception as exc:  # research hook must never block tracking
+                        self._emit_debug(f"WR add-on shadow: {_sym} close note failed: {exc}")
                 # Clear trade-management state and start re-entry cooldown.
                 self._clear_trade_mgmt_state(_sym, reason="position_closed")
 
@@ -4482,6 +4490,75 @@ class MarketService:
             f"WR shadow: {symbol} stopped out (entry {entry:g}, price {price:g}) — "
             f"shadow re-entry pending at the next trigger this hour"
         )
+
+    def _wr_addon_enabled(self) -> bool:
+        from app.services.strategies.defaults import merged_config
+
+        strat = (self._launcher_config.get("strategies") or {}).get("wick_rejection")
+        return bool(merged_config(strat, "wick_rejection").get("shadow_addon_enabled"))
+
+    def _note_wr_addon_entry(
+        self,
+        *,
+        symbol: str,
+        side: str,
+        signal_price: float | None,
+        entry_price: float | None,
+        tp_price: float | None,
+        sl_price: float | None,
+        order_id: Any = None,
+    ) -> None:
+        """Log a WR entry for the add-on shadow and start watching its limit (no orders)."""
+        if not self._wr_addon_enabled():
+            return
+        limit = wr_shadow.addon_limit(side, signal_price)
+        if limit is None:
+            return
+        now = time.time()
+        row = {
+            "kind": "entry", "symbol": symbol.upper(), "side": side, "ts": now,
+            "signal_price": signal_price, "entry_price": entry_price,
+            "tp_price": tp_price, "sl_price": sl_price,
+            "addon_limit": limit, "addon_pct": wr_shadow.ADDON_PCT,
+            "order_id": str(order_id) if order_id else None,
+        }
+        wr_shadow.record_addon(row)
+        self._wr_addon_pending[symbol.upper()] = {
+            "side": side, "limit": limit, "entry_ts": now, "touched": False,
+        }
+        self._emit_debug(
+            f"WR add-on shadow: {symbol} watching sell limit {limit:g} "
+            f"(+{wr_shadow.ADDON_PCT:g}% vs signal {signal_price:g}; log only)"
+        )
+
+    def _check_wr_addon_touch(self, symbol: str, price: float | None) -> None:
+        """Log the first time an open WR position's add-on limit is reached."""
+        pend = self._wr_addon_pending.get(symbol.upper())
+        if not pend or pend.get("touched"):
+            return
+        if not wr_shadow.limit_touched(pend.get("side", "short"), pend.get("limit"), price):
+            return
+        pend["touched"] = True
+        now = time.time()
+        wr_shadow.record_addon({
+            "kind": "touch", "symbol": symbol.upper(), "ts": now, "price": price,
+            "addon_limit": pend.get("limit"), "secs_after_entry": round(now - pend["entry_ts"], 1),
+        })
+        self._emit_debug(
+            f"WR add-on shadow: {symbol} reached the add-on limit {pend.get('limit'):g} "
+            f"(price {price:g}) — add-on would fill (log only)"
+        )
+
+    def _note_wr_addon_close(self, symbol: str) -> None:
+        """Log the original WR position's close for the add-on shadow."""
+        pend = self._wr_addon_pending.pop(symbol.upper(), None)
+        if not pend:
+            return
+        wr_shadow.record_addon({
+            "kind": "close", "symbol": symbol.upper(), "ts": time.time(),
+            "touched_live": bool(pend.get("touched")),
+            "last_price": self.get_last_price(symbol.upper()),
+        })
 
     async def fire_wr_shadow_reentries(self) -> list[dict[str, Any]]:
         """Record a shadow re-short for each stop-out pending this hour (no orders)."""
@@ -4744,6 +4821,8 @@ class MarketService:
                 "_leverage_override": resolved.leverage_override,
                 "_margin_usd": resolved.margin_usd,
                 "_rank_score": signal.rank_score,
+                # Price the TP/SL were computed from (the add-on shadow anchors on it).
+                "_signal_price": last_price,
                 "_strategy_exit": (
                     resolved.strategy_exit.to_dict() if resolved.strategy_exit else None
                 ),
@@ -12354,6 +12433,19 @@ class MarketService:
                 sl_price=stop_loss_price,
                 strategy_exit=decision.get("_strategy_exit"),
             )
+            if decision.get("_strategy_name") == "wick_rejection":
+                try:
+                    self._note_wr_addon_entry(
+                        symbol=symbol,
+                        side=entry_side,
+                        signal_price=self._extract_float(decision.get("_signal_price")) or last_price,
+                        entry_price=executed_price or last_price,
+                        tp_price=take_profit_price,
+                        sl_price=stop_loss_price,
+                        order_id=order_id,
+                    )
+                except Exception as exc:  # research hook must never block an entry
+                    self._emit_debug(f"WR add-on shadow: {symbol} entry note failed: {exc}")
 
         await self._record_trade_execution(
             symbol=symbol,

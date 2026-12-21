@@ -40,6 +40,7 @@ _NON_SWEEP_KEYS = {
     "momentum_eval_interval_seconds",
     # wick_rejection live-only research log (never trades).
     "shadow_reentry_enabled",
+    "shadow_addon_enabled",
 }
 
 
