@@ -14,7 +14,7 @@ from typing import Any
 
 from app.services.strategies import resolve_analysis_block
 from app.services.strategies.defaults import merged_config
-from app.services.trade_management_rules import StrategyExitParams
+from app.services.trade_management_rules import StrategyExitParams, normalize_tp_order_mode
 
 
 def _extract_float(value: Any) -> float | None:
@@ -134,6 +134,14 @@ def strategy_exit_params(
         cfg["leverage"] = leverage
     _tp, sl_pct = exit_price_pcts(cfg)
     stop_mode = str(merged.get("emergency_stop_mode") or "exchange").strip().lower()
+    # Backstop behind the exchange stop: ``stop_fallback_pct`` price % past
+    # the stop's trigger price.
+    fallback_extra = _extract_float(merged.get("stop_fallback_pct")) or 0.0
+    fallback_stop_pct = (
+        fallback_extra
+        if stop_mode == "exchange" and sl_pct is not None and fallback_extra > 0
+        else None
+    )
     return StrategyExitParams(
         max_hold_seconds=max(0.0, (_extract_float(merged.get("max_hold_minutes")) or 0.0) * 60.0),
         software_stop_pct=sl_pct if stop_mode == "software" else None,
@@ -141,6 +149,8 @@ def strategy_exit_params(
             0.0, (_extract_float(merged.get("reentry_cooldown_minutes")) or 0.0) * 60.0
         ),
         use_global_trade_management=bool(merged.get("use_global_trade_management", False)),
+        fallback_stop_pct=fallback_stop_pct,
+        tp_order_mode=normalize_tp_order_mode(merged.get("tp_order_mode")),
     )
 
 
@@ -208,7 +218,9 @@ def resolve_launcher_tp_sl(
         software_stop_pct = strategy_exit.software_stop_pct if strategy_exit else None
         debug_lines.append(
             f"strategy exits: tp={tp_pct}% stop={sl_pct if sl_pct is not None else software_stop_pct}% "
-            f"({stop_mode}) hold={strategy_exit.max_hold_seconds if strategy_exit else 0:.0f}s "
+            f"({stop_mode}) fallback={strategy_exit.fallback_stop_pct if strategy_exit else None}% "
+            f"tp_order={strategy_exit.tp_order_mode if strategy_exit else 'market'} "
+            f"hold={strategy_exit.max_hold_seconds if strategy_exit else 0:.0f}s "
             f"lev={leverage_override} margin={margin_usd} notional={notional_override}"
         )
 

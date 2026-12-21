@@ -285,6 +285,8 @@ class TestBuildLauncherDecisions:
             "software_stop_pct": None,
             "reentry_cooldown_seconds": 3300.0,
             "use_global_trade_management": False,
+            "fallback_stop_pct": 0.5,  # % past the exchange stop
+            "tp_order_mode": "market",
         }
         other = by_name["vwap_reversion"]
         assert other["notional_usd"] == 50.0
@@ -562,3 +564,34 @@ class TestContractValue:
         )
         assert ok is False
         assert payload == {}
+
+
+class TestLimitTakeProfitEntry:
+    """tp_order_mode "limit": only the stop is attached; the TP is scheduled as
+    a resting limit order after the entry."""
+
+    def _run(self, monkeypatch: pytest.MonkeyPatch, mode: str):
+        scheduled: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            MarketService, "_schedule_limit_take_profit",
+            lambda self, **kw: scheduled.append(kw),
+        )
+        exit_params = {"max_hold_seconds": 0.0, "software_stop_pct": None,
+                       "reentry_cooldown_seconds": 3300.0, "use_global_trade_management": False,
+                       "fallback_stop_pct": 0.5, "tp_order_mode": mode}
+        ok, payload, _ = _execute(monkeypatch, {"_strategy_exit": exit_params})
+        return ok, payload, scheduled
+
+    def test_limit_mode_attaches_stop_only_and_schedules_tp(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ok, payload, scheduled = self._run(monkeypatch, "limit")
+        assert ok is True
+        assert _algo_kinds(payload) == {"sl"}
+        assert len(scheduled) == 1
+        assert scheduled[0]["take_profit_price"] == pytest.approx(99.5)
+        assert scheduled[0]["action"] == "SELL"
+
+    def test_market_mode_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        ok, payload, scheduled = self._run(monkeypatch, "market")
+        assert ok is True
+        assert _algo_kinds(payload) == {"tp", "sl"}
+        assert scheduled == []

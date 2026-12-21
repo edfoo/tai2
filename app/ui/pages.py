@@ -5129,6 +5129,11 @@ def register_pages(app: FastAPI) -> None:
                         ui.separator().classes("my-2")
                         ui.label("Exits · owned by the strategy").classes("text-xs font-bold text-slate-700")
                         ui.label(
+                            "TP order: trigger + market = OKX TP algo that sends a market order "
+                            "(pays the spread); resting limit = reduce-only limit order at the TP "
+                            "price (maker). Fallback stop: with the exchange stop, the bot closes at "
+                            "market when price is this far past the stop and the position is still "
+                            "open (a squeeze jumped the stop's limit price). "
                             "'margin' units are % PnL on margin, converted at the leverage actually "
                             "used (35% at 5× = 7% price). Emergency stop: exchange = OKX SL order "
                             "(protects while the app is down); software = no SL order, the bot closes "
@@ -5168,6 +5173,21 @@ def register_pages(app: FastAPI) -> None:
                                 "Also use global trade management",
                                 value=bool(_wr_cfg["use_global_trade_management"]),
                             ).props("dense color=primary")
+                        with ui.row().classes("w-full flex-wrap gap-4 items-start mt-1"):
+                            wr_tp_order_select = ui.select(
+                                {"market": "trigger + market", "limit": "resting limit"},
+                                label="TP order", value=str(_wr_cfg.get("tp_order_mode") or "market"),
+                            ).classes("w-44").props(
+                                "hint='limit: maker fee, no TP slippage' persistent-hint dense"
+                            )
+                            wr_stop_fallback_input = ui.number(
+                                label="Fallback stop (+% past stop)",
+                                value=float(_wr_cfg.get("stop_fallback_pct") or 0.0),
+                                min=0, max=10, step=0.1, format="%.1f",
+                            ).classes("w-52").props(
+                                "hint='Exchange stop only: bot closes at market if the stop "
+                                "did not fill (0 = off)' persistent-hint dense"
+                            )
 
                         # ── Risk / sizing ───────────────────────────────
                         ui.separator().classes("my-2")
@@ -5269,6 +5289,8 @@ def register_pages(app: FastAPI) -> None:
                     "max_hold_minutes": _num(wr_max_hold_input, d["max_hold_minutes"]),
                     "reentry_cooldown_minutes": _num(wr_cooldown_input, d["reentry_cooldown_minutes"]),
                     "use_global_trade_management": bool(wr_use_global_tm_switch.value),
+                    "tp_order_mode": str(wr_tp_order_select.value or "market"),
+                    "stop_fallback_pct": _num(wr_stop_fallback_input, d["stop_fallback_pct"]),
                     "leverage": _num(wr_leverage_input, d["leverage"]),
                     "margin_mode": str(wr_margin_mode_select.value or "fixed_usdt"),
                     "margin_usdt": _num(wr_margin_usdt_input, d["margin_usdt"]),
@@ -5333,6 +5355,8 @@ def register_pages(app: FastAPI) -> None:
                 wr_max_hold_input.value = d["max_hold_minutes"]
                 wr_cooldown_input.value = d["reentry_cooldown_minutes"]
                 wr_use_global_tm_switch.value = d["use_global_trade_management"]
+                wr_tp_order_select.value = d["tp_order_mode"]
+                wr_stop_fallback_input.value = d["stop_fallback_pct"]
                 wr_leverage_input.value = d["leverage"]
                 wr_margin_mode_select.value = d["margin_mode"]
                 wr_margin_usdt_input.value = d["margin_usdt"]

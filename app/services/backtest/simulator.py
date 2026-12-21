@@ -722,16 +722,23 @@ class Simulator:
             return
         if size_fraction >= 1.0:
             self._settle_funding(position, close_ts)
+            # A resting limit TP (``tp_order_mode == "limit"``) fills at the TP
+            # price as a maker: no slippage, maker fee.
+            limit_tp = (
+                reason == "tp"
+                and position.strategy_exit is not None
+                and position.strategy_exit.tp_order_mode == "limit"
+            )
             # Effective exit fill after slippage.
             exit_px = self._cost_model.exit_price_for(
                 close_price,
                 position.is_long,
-                slippage_bps=self._slippage_bps(
+                slippage_bps=0.0 if limit_tp else self._slippage_bps(
                     position.symbol, position.size * close_price, close_ts
                 ),
             )
             exit_notional = position.size * exit_px
-            exit_fee = self._cost_model.fee_for(exit_notional, taker=True)
+            exit_fee = self._cost_model.fee_for(exit_notional, taker=not limit_tp)
             if reason == "liquidation":
                 exit_fee += self._cost_model.liquidation_fee_for(exit_notional)
             position.close_price = exit_px
@@ -1000,6 +1007,7 @@ class Simulator:
             held_seconds=(candle.ts - position.entry_ts) / 1000.0,
             high=candle.high,
             low=candle.low,
+            exchange_stop_price=position.sl_price,
         )
         if decision.reason == "emergency_stop" and decision.stop_price is not None:
             stop = decision.stop_price
@@ -1007,6 +1015,13 @@ class Simulator:
             self._close_position(position, fill, candle.ts, "emergency_stop")
             return True
         if self._check_tp_sl(position, candle):
+            return True
+        # Backstop behind the exchange stop: the simulated stop always fills
+        # first, so in a backtest this does not fire (kept for parity).
+        if decision.reason == "fallback_stop" and decision.stop_price is not None:
+            stop = decision.stop_price
+            fill = min(candle.open, stop) if position.is_long else max(candle.open, stop)
+            self._close_position(position, fill, candle.ts, "fallback_stop")
             return True
         if decision.reason == "time_stop":
             self._close_position(position, candle.close, candle.ts, "time_stop")

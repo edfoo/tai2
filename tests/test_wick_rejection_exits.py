@@ -100,7 +100,15 @@ def _resolve(cfg: dict[str, Any], strategy: str = "wick_rejection",
 class TestResolverExitParams:
     def test_exchange_mode_defaults(self) -> None:
         ex = _resolve(_wr()).strategy_exit
-        assert ex == StrategyExitParams(3600.0, None, 3300.0, False)
+        assert ex == StrategyExitParams(3600.0, None, 3300.0, False, fallback_stop_pct=0.5)
+
+    def test_fallback_off_and_tp_limit_mode(self) -> None:
+        ex = _resolve(_wr(stop_fallback_pct=0, tp_order_mode="limit")).strategy_exit
+        assert ex.fallback_stop_pct is None and ex.tp_order_mode == "limit"
+
+    def test_no_fallback_without_exchange_stop(self) -> None:
+        assert _resolve(_wr(emergency_stop_mode="software")).strategy_exit.fallback_stop_pct is None
+        assert _resolve(_wr(emergency_stop_mode="off")).strategy_exit.fallback_stop_pct is None
 
     def test_software_mode_stop_at_leverage(self) -> None:
         r = _resolve(_wr(emergency_stop_mode="software"))

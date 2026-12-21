@@ -32,6 +32,8 @@ except ImportError:  # pragma: no cover - runtime fallback
 ORDERS_ALGO_PENDING_PATH = "/api/v5/trade/orders-algo-pending"
 ORDERS_ALGO_HISTORY_PATH = "/api/v5/trade/orders-algo-history"
 SET_LEVERAGE_PATH = "/api/v5/account/set-leverage"
+ORDERS_PENDING_PATH = "/api/v5/trade/orders-pending"
+CANCEL_ORDER_PATH = "/api/v5/trade/cancel-order"
 
 def _ensure_okx_utils() -> None:
     if not OkxUtils:
@@ -381,6 +383,51 @@ class OkxTradeAdapter:
         if hasattr(self._api, "_request_with_params") and GET:
             return self._api._request_with_params(GET, endpoint, params)
         raise RuntimeError("OKX trade client cannot list algo orders")
+
+    def list_pending_orders(
+        self,
+        *,
+        instType: str | None = "SWAP",
+        instId: str | None = None,
+        subAcct: str | None = None,
+    ) -> Any:
+        """Open (live / partially filled) regular orders: ``/trade/orders-pending``."""
+        if not self._api:
+            raise RuntimeError("Trade API unavailable")
+        params = {
+            key: value
+            for key, value in {"instType": instType, "instId": instId, "subAcct": subAcct}.items()
+            if value not in (None, "")
+        }
+        if hasattr(self._api, "_request_with_params") and GET:
+            return self._api._request_with_params(GET, ORDERS_PENDING_PATH, params)
+        getter = getattr(self._api, "get_order_list", None)
+        if getter:
+            return getter(**{k: v for k, v in params.items() if k != "subAcct"})
+        raise RuntimeError("OKX trade client cannot list pending orders")
+
+    def cancel_order(
+        self,
+        *,
+        instId: str,
+        ordId: str | None = None,
+        clOrdId: str | None = None,
+        subAcct: str | None = None,
+    ) -> Any:
+        """Cancel one regular order: ``/trade/cancel-order``."""
+        if not self._api:
+            raise RuntimeError("Trade API unavailable")
+        params = {
+            key: value
+            for key, value in {"instId": instId, "ordId": ordId, "clOrdId": clOrdId, "subAcct": subAcct}.items()
+            if value not in (None, "")
+        }
+        if hasattr(self._api, "_request_with_params") and POST:
+            return self._api._request_with_params(POST, CANCEL_ORDER_PATH, params)
+        canceller = getattr(self._api, "cancel_order", None)
+        if canceller:
+            return canceller(**{k: v for k, v in params.items() if k != "subAcct"})
+        raise RuntimeError("OKX trade client cannot cancel orders")
 
 
 def build_okx_sdk_clients(

@@ -33,7 +33,7 @@ class BacktestRunRequest(BaseModel):
     strategy_config: dict[str, Any] | None = None
     guardrails_config: dict[str, Any] | None = None
     taker_fee_bps: float = Field(default=5.0, ge=0.0)
-    maker_fee_bps: float = Field(default=0.0, ge=0.0)
+    maker_fee_bps: float = Field(default=2.0, ge=0.0)
     slippage_bps: float = Field(default=0.0, ge=0.0)
     slippage_mode: str = Field(default="ohlcv_liquidity", pattern="^(fixed|ohlcv_liquidity|tape_spread)$")
     slippage_stress_multiplier: float = Field(default=1.0, ge=0.0)

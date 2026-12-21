@@ -456,6 +456,10 @@ class MarketService:
         # first entry on a symbol paid a rejected "net" call first.
         self._account_hedge_mode: bool | None = None
         self._leverage_complement_tasks: set[asyncio.Task[Any]] = set()
+        # wick_rejection tp_order_mode "limit": resting reduce-only TP orders
+        # (symbol -> {ord_id, cl_ord_id, px}) and their placement/cleanup tasks.
+        self._tp_limit_orders: dict[str, dict[str, Any]] = {}
+        self._tp_limit_tasks: set[asyncio.Task[Any]] = set()
         self._missing_isolated_wallet_symbols: set[str] = set()
         self._position_tiers: dict[str, dict[str, Any]] = {}
         self._subscribed_symbols: set[str] = set()
@@ -2566,6 +2570,12 @@ class MarketService:
         # A strategy that owns its exits uses its own re-entry cooldown
         # (wick_rejection ``reentry_cooldown_minutes``) instead of the global one.
         owned = StrategyExitParams.from_dict(old_state.get("strategy_exit"))
+        if (
+            owned is not None
+            and owned.tp_order_mode == "limit"
+            and reason in self._POSITION_GONE_REASONS
+        ):
+            self._schedule_tp_limit_cleanup(symbol_key)
         if owned is not None:
             cooldown_sec = owned.reentry_cooldown_seconds
         else:
@@ -2869,6 +2879,7 @@ class MarketService:
                     held_seconds=held_sec,
                     high=last_price,
                     low=last_price,
+                    exchange_stop_price=self._extract_float(state.get("sl_price")),
                 )
                 if exit_decision.close:
                     if exit_decision.reason == "emergency_stop":
@@ -2876,6 +2887,19 @@ class MarketService:
                             f"price {last_price:g} crossed software stop "
                             f"{exit_decision.stop_price:g} ({owned_exit.software_stop_pct:g}% "
                             f"from entry {entry_price:g})"
+                        )
+                    elif exit_decision.reason == "fallback_stop":
+                        detail = (
+                            f"price {last_price:g} is past the fallback stop "
+                            f"{exit_decision.stop_price:g} ({owned_exit.fallback_stop_pct:g}% "
+                            f"past the exchange stop {state.get('sl_price')}) and the position "
+                            f"is still open: the exchange stop did not close it"
+                        )
+                        self._record_execution_feedback(
+                            symbol,
+                            "Fallback stop: exchange stop did not close the position; closing at market",
+                            level="warning",
+                            meta={"last_price": last_price, "fallback_stop": exit_decision.stop_price},
                         )
                     else:
                         detail = (
@@ -12008,6 +12032,13 @@ class MarketService:
         attach_algo_orders: list[dict[str, Any]] | None = None
         attachments_take_profit = None
         attachments_stop_loss = None
+        # wick_rejection ``tp_order_mode = "limit"``: only the stop is attached
+        # (or placed as an algo); the take profit goes in as a resting
+        # reduce-only limit order once the position is open.
+        _owned_exit = StrategyExitParams.from_dict(decision.get("_strategy_exit"))
+        tp_as_limit = bool(
+            not reduce_only and _owned_exit is not None and _owned_exit.tp_order_mode == "limit"
+        )
         if reduce_only:
             await self._cancel_position_protection(symbol)
             take_profit_price = None
@@ -12117,7 +12148,7 @@ class MarketService:
                         return False
                     if attachments_take_profit or attachments_stop_loss:
                         attach_algo_orders = self._build_attach_algo_orders(
-                            take_profit_price=attachments_take_profit,
+                            take_profit_price=None if tp_as_limit else attachments_take_profit,
                             stop_loss_price=attachments_stop_loss,
                             symbol=symbol,
                             action=action,
@@ -12368,7 +12399,7 @@ class MarketService:
                 protection_ready = await self._confirm_attached_protection(
                     symbol=symbol,
                     order_id=str(order_id),
-                    take_profit_price=attachments_take_profit,
+                    take_profit_price=None if tp_as_limit else attachments_take_profit,
                     stop_loss_price=attachments_stop_loss,
                     attach_client_id=next(
                         (
@@ -12388,7 +12419,7 @@ class MarketService:
                     symbol=symbol,
                     trade_mode=trade_mode,
                     action=action,
-                    take_profit_price=take_profit_price,
+                    take_profit_price=None if tp_as_limit else take_profit_price,
                     stop_loss_price=stop_loss_price,
                     dual_side_mode=dual_side_mode,
                     pos_side=pos_side,
@@ -12405,6 +12436,16 @@ class MarketService:
                             "stop_loss": stop_loss_price,
                         },
                     )
+
+        if tp_as_limit and take_profit_price:
+            self._schedule_limit_take_profit(
+                symbol=symbol,
+                trade_mode=trade_mode,
+                action=action,
+                take_profit_price=take_profit_price,
+                dual_side_mode=dual_side_mode,
+                pos_side=pos_side,
+            )
 
         _is_launcher_decision = str(decision.get("_decision_origin") or "").lower() == "launcher"
         if not reduce_only and _is_launcher_decision:
@@ -14413,6 +14454,230 @@ class MarketService:
         sanitized = "".join(ch for ch in str(symbol) if ch.isalnum()).lower() or "symbol"
         value = f"tai2{sanitized}tpsl"
         return value[:32]
+
+    # Reasons passed to ``_clear_trade_mgmt_state`` once the position is gone
+    # (or a full market close was accepted).
+    _POSITION_GONE_REASONS = frozenset(
+        {"flat", "position_closed", "time_stop", "emergency_stop", "fallback_stop"}
+    )
+
+    def _track_tp_limit_task(self, coro: Any, name: str) -> asyncio.Task[Any] | None:
+        try:
+            task = asyncio.get_running_loop().create_task(coro, name=name)
+        except RuntimeError:  # no running loop (sync caller in tests)
+            coro.close()
+            return None
+        self._tp_limit_tasks.add(task)
+        task.add_done_callback(self._tp_limit_tasks.discard)
+        return task
+
+    def _schedule_limit_take_profit(
+        self,
+        *,
+        symbol: str,
+        trade_mode: str,
+        action: str,
+        take_profit_price: float,
+        dual_side_mode: bool,
+        pos_side: str | None,
+    ) -> asyncio.Task[Any] | None:
+        """Place the resting limit TP in the background.
+
+        Runs after the entry so the next entry of the same trigger (they
+        execute one after another) does not wait for these calls.
+        """
+        return self._track_tp_limit_task(
+            self._place_limit_take_profit(
+                symbol=symbol,
+                trade_mode=trade_mode,
+                action=action,
+                take_profit_price=take_profit_price,
+                dual_side_mode=dual_side_mode,
+                pos_side=pos_side,
+            ),
+            name=f"tp-limit-{symbol}",
+        )
+
+    async def _place_limit_take_profit(
+        self,
+        *,
+        symbol: str,
+        trade_mode: str,
+        action: str,
+        take_profit_price: float,
+        dual_side_mode: bool,
+        pos_side: str | None,
+    ) -> bool:
+        """Rest a reduce-only limit order at the TP price for the open position.
+
+        On any failure the TP falls back to a standalone trigger algo (market
+        order on trigger), so the position never stays without a take profit.
+        Returns True when the limit order was accepted.
+        """
+        if not self._trade_api:
+            return False
+        symbol_key = symbol.upper()
+        close_side = "buy" if (action or "").upper() == "SELL" else "sell"
+        reason = ""
+        try:
+            # A TP order left over from an earlier position on this symbol
+            # (e.g. it closed while the app was down) would close this one.
+            await self._cancel_bot_reduce_only_orders(symbol)
+            detected = await self._wait_for_position(
+                symbol, pos_side=pos_side if dual_side_mode else None
+            )
+            if detected is None:
+                reason = "position not detected"
+            else:
+                size = abs(detected)
+                size = self._quantize_order_size(symbol, size) or size
+                cl_ord_id = self._generate_client_order_id("tai2tp")
+                payload: dict[str, Any] = {
+                    "instId": symbol,
+                    "tdMode": trade_mode or "isolated",
+                    "side": close_side,
+                    "ordType": "limit",
+                    "px": self._format_price(take_profit_price, symbol),
+                    "sz": self._format_size(size),
+                    "clOrdId": cl_ord_id,
+                }
+                if self._sub_account and self._sub_account_use_master:
+                    payload["subAcct"] = self._sub_account
+                include_pos_side = pos_side
+                for _attempt in range(2):
+                    submission = dict(payload)
+                    if include_pos_side:
+                        # Hedge mode: posSide + the opposite side closes; OKX
+                        # documents reduceOnly for net mode only.
+                        submission["posSide"] = include_pos_side
+                    else:
+                        submission["reduceOnly"] = "true"
+                    response = await self._guarded_to_thread(
+                        self._trade_api_sem, lambda: self._trade_api.place_order(**submission)
+                    )
+                    normalized = self._normalize_order_response(response)
+                    if normalized:
+                        self._tp_limit_orders[symbol_key] = {
+                            "ord_id": normalized.get("ordId"),
+                            "cl_ord_id": cl_ord_id,
+                            "px": take_profit_price,
+                        }
+                        meta = self._position_protection.get(symbol_key)
+                        if isinstance(meta, dict):
+                            meta["take_profit"] = take_profit_price
+                        self._emit_debug(
+                            f"Limit TP placed for {symbol}: {close_side} {payload['sz']} @ "
+                            f"{payload['px']} (ordId={normalized.get('ordId')})"
+                        )
+                        return True
+                    if include_pos_side and self._response_indicates_pos_side_error(response):
+                        include_pos_side = None
+                        continue
+                    reason = f"rejected: {response}"
+                    break
+        except Exception as exc:  # pragma: no cover - network dependency
+            reason = f"error: {exc}"
+        self._record_execution_feedback(
+            symbol,
+            "Limit TP not placed; falling back to a trigger TP algo",
+            level="warning",
+            meta={"take_profit": take_profit_price, "reason": reason[:300]},
+        )
+        self._emit_debug(f"Limit TP for {symbol} not placed ({reason[:200]}); placing trigger TP algo")
+        try:
+            await self._place_position_protection(
+                symbol=symbol,
+                trade_mode=trade_mode,
+                action=action,
+                take_profit_price=take_profit_price,
+                stop_loss_price=None,
+                dual_side_mode=dual_side_mode,
+                pos_side=pos_side,
+            )
+        except Exception as exc:  # pragma: no cover - network dependency
+            self._emit_debug(f"Fallback TP algo for {symbol} failed: {exc}")
+        return False
+
+    def _schedule_tp_limit_cleanup(self, symbol: str) -> asyncio.Task[Any] | None:
+        """After a limit-TP position closes: cancel its leftover orders."""
+        return self._track_tp_limit_task(
+            self._cleanup_tp_limit_position(symbol), name=f"tp-limit-cleanup-{symbol}"
+        )
+
+    async def _cleanup_tp_limit_position(self, symbol: str) -> None:
+        """Cancel what a closed limit-TP position leaves behind.
+
+        The resting TP order (stop or fallback closed the position), the stop
+        algo (the TP filled; nothing else cancels it) and the stop's own limit
+        order if a squeeze jumped past it.  Only bot-tagged orders are touched.
+        """
+        self._tp_limit_orders.pop(symbol.upper(), None)
+        try:
+            await self._cancel_bot_reduce_only_orders(symbol)
+        except Exception as exc:  # pragma: no cover - network dependency
+            self._emit_debug(f"Limit TP cleanup for {symbol}: order cancel failed: {exc}")
+        try:
+            await self._cancel_position_protection(symbol)
+        except Exception as exc:  # pragma: no cover - network dependency
+            self._emit_debug(f"Limit TP cleanup for {symbol}: stop algo cancel failed: {exc}")
+
+    async def _cancel_bot_reduce_only_orders(self, symbol: str) -> int:
+        """Cancel the bot's open reduce-only orders on ``symbol``; returns the count.
+
+        Bot orders carry a ``tai2``-style clOrdId; a stop algo's triggered
+        limit order carries the algo's ``algoClOrdId`` instead.
+        """
+        if not self._trade_api or not hasattr(self._trade_api, "list_pending_orders"):
+            return 0
+        kwargs: dict[str, Any] = {"instType": "SWAP", "instId": symbol}
+        if self._sub_account and self._sub_account_use_master:
+            kwargs["subAcct"] = self._sub_account
+        response = await self._guarded_to_thread(
+            self._trade_api_sem, lambda: self._trade_api.list_pending_orders(**kwargs)
+        )
+        cancelled = 0
+        for order in self._safe_data(response):
+            if not isinstance(order, dict):
+                continue
+            if str(order.get("instId") or symbol).upper() != symbol.upper():
+                continue
+            cl_ord_id = str(order.get("clOrdId") or "")
+            algo_cl_ord_id = str(order.get("algoClOrdId") or "")
+            if not (
+                self._is_bot_client_order_id(cl_ord_id)
+                or self._is_bot_client_order_id(algo_cl_ord_id)
+            ):
+                continue
+            if not self._is_closing_order(order):
+                continue
+            cancel_kwargs: dict[str, Any] = {"instId": symbol, "ordId": order.get("ordId")}
+            if self._sub_account and self._sub_account_use_master:
+                cancel_kwargs["subAcct"] = self._sub_account
+            try:
+                result = await self._guarded_to_thread(
+                    self._trade_api_sem, lambda kw=cancel_kwargs: self._trade_api.cancel_order(**kw)
+                )
+                self._emit_debug(
+                    f"Cancelled leftover order {order.get('ordId')} ({cl_ord_id or algo_cl_ord_id}) "
+                    f"on {symbol}: {result}"
+                )
+                cancelled += 1
+            except Exception as exc:  # pragma: no cover - network dependency
+                self._emit_debug(f"Cancel of order {order.get('ordId')} on {symbol} failed: {exc}")
+        return cancelled
+
+    @staticmethod
+    def _is_closing_order(order: dict[str, Any]) -> bool:
+        """True for an order that can only reduce a position.
+
+        Net mode: ``reduceOnly``.  Hedge mode: buy on the short side or sell on
+        the long side.
+        """
+        if str(order.get("reduceOnly") or "").lower() == "true":
+            return True
+        pos_side = str(order.get("posSide") or "").lower()
+        side = str(order.get("side") or "").lower()
+        return (pos_side == "short" and side == "buy") or (pos_side == "long" and side == "sell")
 
     async def _refresh_position_protection(
         self,

@@ -210,10 +210,11 @@ class BacktestConfig:
     # falls back to "closed" mode automatically.
     evaluation_timeframe: str = "1m"
     # ── Cost model (fees / slippage / funding) ────────────────────────
-    # Taker fee per fill in basis points (5 = 0.05%).  Maker fills are not
-    # modeled by the launcher (market orders), so maker_fee_bps defaults to 0.
+    # Taker fee per fill in basis points (5 = 0.05%).  Maker fee (OKX base
+    # tier 0.02%) applies only to resting limit fills: wick_rejection's
+    # ``tp_order_mode = "limit"`` take profit.  Everything else is taker.
     taker_fee_bps: float = 5.0
-    maker_fee_bps: float = 0.0
+    maker_fee_bps: float = 2.0
     # Base adverse entry/exit bps. The default OHLCV mode adds a prior-bar
     # range/turnover impact proxy; it does not use the execution candle.
     slippage_bps: float = 0.0

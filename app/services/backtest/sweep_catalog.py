@@ -288,6 +288,7 @@ STRATEGY_SWEEP_PARAMS: dict[str, dict[str, str]] = {
         "min_big_bodies": "1, 2",
         "tp_unit": "price, margin",
         "emergency_stop_mode": "exchange, software, off",
+        "tp_order_mode": "market, limit",
         "emergency_stop_unit": "margin, price",
         "use_global_trade_management": "false, true",
         "max_hold_minutes": "15, 30, 60",

@@ -12,7 +12,8 @@ actually net.
 
 Config knobs:
   * ``taker_fee_bps``  — fee per taker fill, in basis points (default 5 = 0.05%).
-  * ``maker_fee_bps``  — fee per maker fill (default 0; launcher uses market/taker).
+  * ``maker_fee_bps``  — fee per maker fill (BacktestConfig default 2 = 0.02%; only
+    wick_rejection's limit take profit fills as maker).
     * ``slippage_bps``   — base adverse price move on entry/exit (default 0).
     * ``slippage_mode``  — fixed bps, a prior-OHLCV range/turnover proxy, or a
       trade-tape/OHLCV spread estimate (``tape_spread``).

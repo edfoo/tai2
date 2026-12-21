@@ -41,6 +41,8 @@ _NON_SWEEP_KEYS = {
     # wick_rejection live-only research log (never trades).
     "shadow_reentry_enabled",
     "shadow_addon_enabled",
+    # Backstop behind the exchange stop: the simulated stop always fills first.
+    "stop_fallback_pct",
 }
 
 

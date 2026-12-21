@@ -476,6 +476,15 @@ DEFAULT_WICK_REJECTION: dict[str, Any] = {
     "emergency_stop_unit": "margin",   # price | margin
     "max_hold_minutes": 60,            # 0 = off
     "reentry_cooldown_minutes": 55,
+    # With emergency_stop_mode "exchange": close at market when price is this
+    # many price-% past the stop's trigger price and the position is still
+    # open (the stop's limit order was jumped).  0 = off.  Never fires in a
+    # backtest.
+    "stop_fallback_pct": 0.5,
+    # Take profit as an attached trigger algo + market order ("market") or a
+    # resting reduce-only limit order at the TP price ("limit": maker fee, no
+    # TP slippage; live Dec 2026 market TPs filled a median 0.19% past the TP).
+    "tp_order_mode": "market",
     # Research: after a stop-out, log (never trade) the price a re-short would
     # get at the next trigger in the same hour -> logs/wr_shadow.jsonl.
     "shadow_reentry_enabled": True,

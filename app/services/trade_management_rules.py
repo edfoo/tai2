@@ -426,6 +426,15 @@ class StrategyExitParams:
     reentry_cooldown_seconds: float = 0.0
     # True → the global trade-management rules also run for the position.
     use_global_trade_management: bool = False
+    # Backstop behind the exchange stop (emergency_stop_mode "exchange"):
+    # price % past the exchange stop's trigger at which the bot closes at
+    # market if the position is still open, e.g. when a squeeze jumped past
+    # the stop order's limit price and left it unfilled.  None = off.
+    fallback_stop_pct: float | None = None
+    # How the take profit is placed: "market" (attached trigger algo that
+    # sends a market order) or "limit" (a resting reduce-only limit order at
+    # the TP price, maker fee, no TP slippage).
+    tp_order_mode: str = "market"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -433,6 +442,8 @@ class StrategyExitParams:
             "software_stop_pct": self.software_stop_pct,
             "reentry_cooldown_seconds": self.reentry_cooldown_seconds,
             "use_global_trade_management": self.use_global_trade_management,
+            "fallback_stop_pct": self.fallback_stop_pct,
+            "tp_order_mode": self.tp_order_mode,
         }
 
     @classmethod
@@ -440,6 +451,7 @@ class StrategyExitParams:
         if not isinstance(data, dict):
             return None
         stop = _extract_float(data.get("software_stop_pct"))
+        fallback = _extract_float(data.get("fallback_stop_pct"))
         return cls(
             max_hold_seconds=max(0.0, _extract_float(data.get("max_hold_seconds")) or 0.0),
             software_stop_pct=stop if stop is not None and stop > 0 else None,
@@ -447,23 +459,46 @@ class StrategyExitParams:
                 0.0, _extract_float(data.get("reentry_cooldown_seconds")) or 0.0
             ),
             use_global_trade_management=bool(data.get("use_global_trade_management", False)),
+            fallback_stop_pct=fallback if fallback is not None and fallback > 0 else None,
+            tp_order_mode=normalize_tp_order_mode(data.get("tp_order_mode")),
         )
+
+
+def normalize_tp_order_mode(value: Any) -> str:
+    """``"limit"`` or ``"market"`` (anything else, including None)."""
+    return "limit" if str(value or "").strip().lower() == "limit" else "market"
 
 
 @dataclass(slots=True, frozen=True)
 class StrategyExitDecision:
     close: bool = False
-    reason: str | None = None        # "emergency_stop" | "time_stop"
-    stop_price: float | None = None  # the software-stop level (emergency_stop only)
+    reason: str | None = None        # "emergency_stop" | "fallback_stop" | "time_stop"
+    stop_price: float | None = None  # the stop level (emergency_stop / fallback_stop)
 
 
 def software_stop_price(
     params: StrategyExitParams, *, is_long: bool, entry_price: float
 ) -> float | None:
     """Price at which the software emergency stop triggers, or None when off."""
-    if params.software_stop_pct is None or entry_price <= 0:
+    return _stop_from_entry(params.software_stop_pct, is_long=is_long, entry_price=entry_price)
+
+
+def fallback_stop_price(
+    params: StrategyExitParams, *, is_long: bool, exchange_stop_price: float | None
+) -> float | None:
+    """Price at which the backstop behind the exchange stop closes: that many
+    % past the stop's trigger.  None when off or without an exchange stop."""
+    if exchange_stop_price is None or exchange_stop_price <= 0:
         return None
-    pct = params.software_stop_pct / 100.0
+    return _stop_from_entry(
+        params.fallback_stop_pct, is_long=is_long, entry_price=exchange_stop_price
+    )
+
+
+def _stop_from_entry(pct_value: float | None, *, is_long: bool, entry_price: float) -> float | None:
+    if pct_value is None or entry_price <= 0:
+        return None
+    pct = pct_value / 100.0
     return entry_price * (1.0 - pct) if is_long else entry_price * (1.0 + pct)
 
 
@@ -475,6 +510,7 @@ def compute_strategy_exit(
     held_seconds: float,
     high: float,
     low: float,
+    exchange_stop_price: float | None = None,
 ) -> StrategyExitDecision:
     """Decide whether a strategy-owned-exit position must close now.
 
@@ -486,11 +522,22 @@ def compute_strategy_exit(
     The simulator checks the emergency stop **before** the TP so a candle that
     touches both fills the stop (conservative, §3.7), and the time stop after
     the TP.  Callers that need that split read ``reason``.
+
+    The fallback stop (``fallback_stop_pct`` past ``exchange_stop_price``)
+    only matters when the exchange stop failed to close the position: the
+    simulator checks it after the TP/SL, so in a backtest, where the exchange
+    stop always fills, it never fires.
     """
     stop = software_stop_price(params, is_long=is_long, entry_price=entry_price)
     if stop is not None:
         if (is_long and low <= stop) or (not is_long and high >= stop):
             return StrategyExitDecision(close=True, reason="emergency_stop", stop_price=stop)
+    backstop = fallback_stop_price(
+        params, is_long=is_long, exchange_stop_price=exchange_stop_price
+    )
+    if backstop is not None:
+        if (is_long and low <= backstop) or (not is_long and high >= backstop):
+            return StrategyExitDecision(close=True, reason="fallback_stop", stop_price=backstop)
     if params.max_hold_seconds > 0 and held_seconds >= params.max_hold_seconds:
         return StrategyExitDecision(close=True, reason="time_stop")
     return StrategyExitDecision()
