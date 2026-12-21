@@ -27,6 +27,7 @@ live-checkout rules: not at :58–:00 UTC, and no WR position open.
 | tmsim.py | re-short after stop, trailing >2% | not worth it |
 | reshort_above.py | re-short at HH:59 only if price is still above the original stop (2026-12-21) | −67 at 2.1/4.9, no |
 | long_after_stop.py | how far price runs after a stop; LONG at the stop, split by minutes after HH:00 (2026-12-21) | coin flip; only 6 stops within 10 min, no |
+| delay1h.py | postpone every entry by 1h, or only for coins with <=2 big green 1H candles before the signal (2026-12-21) | +99 / best narrowed +333 vs +597 now, no |
 | robust.py, funding_filter.py | robustness per window, funding filter | no filter |
 | score_shadow.py | scores logs/wr_shadow.jsonl (re-entry shadow) | — |
 | features.py, tape.py, analyze_feat.py, gate_scan.py, live_feat.py | SL vs TP entry features incl. tape footprint | nothing separates |
