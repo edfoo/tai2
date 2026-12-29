@@ -292,9 +292,15 @@ def _seed(service: MarketService, mode: str) -> None:
 
 
 class TestCleanupOnClose:
-    def _close(self, mode: str, reason: str):
+    def _close(self, mode: str, reason: str, *, open_on_okx: bool | None = False):
         api = FakeTradeApi(pending=PENDING)
-        service, _, algos = _service(api)
+        service, log, algos = _service(api)
+        self.log = log
+
+        async def position_open(symbol: str) -> bool | None:
+            return open_on_okx
+
+        service._position_open_on_exchange = position_open  # type: ignore[method-assign]
 
         async def run() -> None:
             _seed(service, mode)
@@ -319,6 +325,72 @@ class TestCleanupOnClose:
     def test_other_reason_untouched(self) -> None:
         api, algos, _ = self._close("limit", "regime_breakdown")
         assert api.cancelled == [] and algos == []
+
+    def test_still_open_on_okx_leaves_tp_and_stop(self) -> None:
+        # ZRX 2026-12-29: a stale snapshot reported the new position closed.
+        api, algos, service = self._close("limit", "position_closed", open_on_okx=True)
+        assert api.cancelled == [] and algos == []
+        assert SYMBOL in service._tp_limit_orders
+        assert any("skipped: position still open on OKX" in m for m in self.log)
+
+    def test_unknown_position_state_leaves_orders(self) -> None:
+        api, algos, _ = self._close("limit", "position_closed", open_on_okx=None)
+        assert api.cancelled == [] and algos == []
+
+
+class FakeAccountApi:
+    def __init__(self, response: Any) -> None:
+        self.response = response
+        self.calls: list[dict[str, Any]] = []
+
+    def get_positions(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        return self.response
+
+
+class TestPositionOpenOnExchange:
+    def _ask(self, response: Any) -> bool | None:
+        service, _, _ = _service(FakeTradeApi())
+        service._account_api = FakeAccountApi(response)
+        return asyncio.run(service._position_open_on_exchange(SYMBOL))
+
+    def test_open(self) -> None:
+        assert self._ask({"code": "0", "data": [{"instId": SYMBOL, "posSide": "short", "pos": "545"}]}) is True
+
+    def test_flat_record_is_closed(self) -> None:
+        assert self._ask({"code": "0", "data": [{"instId": SYMBOL, "posSide": "short", "pos": "0"}]}) is False
+        assert self._ask({"code": "0", "data": []}) is False
+
+    def test_error_is_unknown(self) -> None:
+        assert self._ask({"code": "50011", "msg": "rate limit", "data": []}) is None
+
+    def test_no_account_api_is_unknown(self) -> None:
+        service, _, _ = _service(FakeTradeApi())
+        assert asyncio.run(service._position_open_on_exchange(SYMBOL)) is None
+
+
+class TestLauncherPruneGrace:
+    def _prune(self, opened_ago: float) -> MarketService:
+        service, _, _ = _service(FakeTradeApi())
+        service._launcher_config = {"mode": "launcher_only"}
+        service._last_full_snapshot = {"positions": []}  # taken before the fill
+        key = f"wick_rejection:{SYMBOL}"
+        service._launcher_in_position[key] = {
+            "side": "short", "strategy": "wick_rejection", "opened_at": time.time() - opened_ago,
+        }
+        _seed(service, "limit")
+        asyncio.run(service._check_launcher())
+        return service
+
+    def test_fresh_entry_is_kept(self) -> None:
+        service = self._prune(3.0)
+        assert f"wick_rejection:{SYMBOL}" in service._launcher_in_position
+        assert SYMBOL in service._trade_mgmt_state
+
+    def test_old_entry_is_pruned(self) -> None:
+        service = self._prune(120.0)
+        assert f"wick_rejection:{SYMBOL}" not in service._launcher_in_position
+        assert SYMBOL not in service._trade_mgmt_state
 
 
 class TestLiveFallbackStop:

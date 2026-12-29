@@ -4436,6 +4436,9 @@ class MarketService:
         trimmed["as_of_ts"] = int(now)
         return trimmed
 
+    # Seconds after an entry before _check_launcher may drop its tracking.
+    _LAUNCHER_PRUNE_GRACE_SECONDS = 60.0
+
     async def _check_launcher(self) -> None:
         """Update Launcher position-tracking state for the scheduler's on_close trigger.
 
@@ -4467,6 +4470,11 @@ class MarketService:
             _parts = strat_key.split(":", 1)
             _sym = _parts[1] if len(_parts) > 1 else strat_key
             if _sym not in active_symbols:
+                # A snapshot taken just before the entry filled lacks the new
+                # position: give fresh entries a grace period.
+                _opened = self._extract_float((self._launcher_in_position.get(strat_key) or {}).get("opened_at"))
+                if _opened and time.time() - _opened < self._LAUNCHER_PRUNE_GRACE_SECONDS:
+                    continue
                 self._emit_debug(f"Launcher: {strat_key} no longer in positions — clearing tracking")
                 self._launcher_in_position.pop(strat_key, None)
                 if _parts[0] == "wick_rejection":
@@ -14611,6 +14619,27 @@ class MarketService:
         algo (the TP filled; nothing else cancels it) and the stop's own limit
         order if a squeeze jumped past it.  Only bot-tagged orders are touched.
         """
+        # The close signal can come from a stale positions snapshot (one taken
+        # just before the entry filled); cancelling then would leave a live
+        # position without its TP and stop. Confirm with OKX first.
+        try:
+            still_open = await self._position_open_on_exchange(symbol)
+        except Exception as exc:  # pragma: no cover - network dependency
+            self._emit_debug(f"Limit TP cleanup for {symbol}: position check failed: {exc}")
+            still_open = None
+        if still_open is not False:
+            what = "still open on OKX" if still_open else "could not be confirmed closed"
+            self._emit_debug(
+                f"Limit TP cleanup for {symbol} skipped: position {what}; TP and stop left in place"
+            )
+            if still_open:
+                self._record_execution_feedback(
+                    symbol,
+                    "Limit TP cleanup skipped: the bot saw the position as closed but OKX "
+                    "still shows it open. TP and stop left in place; the bot no longer tracks it.",
+                    level="warning",
+                )
+            return
         self._tp_limit_orders.pop(symbol.upper(), None)
         try:
             await self._cancel_bot_reduce_only_orders(symbol)
@@ -14620,6 +14649,30 @@ class MarketService:
             await self._cancel_position_protection(symbol)
         except Exception as exc:  # pragma: no cover - network dependency
             self._emit_debug(f"Limit TP cleanup for {symbol}: stop algo cancel failed: {exc}")
+
+    async def _position_open_on_exchange(self, symbol: str) -> bool | None:
+        """Ask OKX over REST (never the cached snapshot) whether ``symbol`` has a position.
+
+        True / False, or None when it cannot be told (no account API or an error).
+        """
+        if not self._account_api:
+            return None
+        kwargs: dict[str, Any] = {"instType": "SWAP", "instId": symbol}
+        if self._sub_account and self._sub_account_use_master:
+            kwargs["subAcct"] = self._sub_account
+        response = await self._guarded_to_thread(
+            self._account_api_sem, self._account_api.get_positions, **kwargs
+        )
+        if not isinstance(response, dict) or str(response.get("code")) != "0":
+            return None
+        for entry in self._safe_data(response):
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("instId") or "").upper() != symbol.upper():
+                continue
+            if abs(self._extract_float(entry.get("pos")) or 0.0) > 0:
+                return True
+        return False
 
     async def _cancel_bot_reduce_only_orders(self, symbol: str) -> int:
         """Cancel the bot's open reduce-only orders on ``symbol``; returns the count.
