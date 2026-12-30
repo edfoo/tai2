@@ -14116,6 +14116,28 @@ class MarketService:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    async def _reconcile_position_open(self, symbol: str, pos_side: str) -> bool:
+        """True when ``symbol`` still has a ``pos_side`` (or net) position.
+
+        False when flat or when it cannot be told, so the reconciler falls back
+        to settling with the closes it has.
+        """
+        try:
+            records = await self._fetch_positions(symbol)
+        except Exception:  # pragma: no cover - network variance
+            return False
+        for entry in records or []:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("instId") or "").upper() != symbol.upper():
+                continue
+            side = str(entry.get("posSide") or "net").lower()
+            if side not in (pos_side, "net"):
+                continue
+            if abs(self._extract_float(entry.get("pos")) or 0.0) > 0:
+                return True
+        return False
+
     async def _reconcile_fills(self) -> None:
         """Poll OKX fills-history and back-fill realized PnL on locally recorded entry trades.
 
@@ -14283,7 +14305,16 @@ class MarketService:
             used_fill_ids = set()
 
         # Oldest close first, so FIFO pairs it with the oldest open entry.
-        for group in sorted(groups.values(), key=lambda g: g["ts"] or 0.0):
+        ordered = sorted(groups.values(), key=lambda g: g["ts"] or 0.0)
+        # Close time of each close order that already settled an entry, per
+        # symbol and side. A close can only settle an entry opened after the
+        # previous settled close: the rest of a close that settled an entry
+        # (a limit TP's later part, KAT 2026-12-21) must not settle an older row.
+        settled_ts: dict[tuple[str, str], list[float]] = {}
+        for g in ordered:
+            if g["ts"] is not None and used_fill_ids.intersection(g["fill_ids"]):
+                settled_ts.setdefault((g["inst_id"], g["side"]), []).append(g["ts"])
+        for group in ordered:
             inst_id = group["inst_id"]
             if used_fill_ids.intersection(group["fill_ids"]):
                 # This close already settled an entry.
@@ -14307,6 +14338,15 @@ class MarketService:
                     if (self._row_epoch(c.get("timestamp")) or 0.0)
                     <= close_ts + self.RECONCILE_ENTRY_TS_TOLERANCE_SECONDS
                 ]
+                prev_settled = [
+                    t for t in settled_ts.get((inst_id, group["side"]), []) if t < close_ts
+                ]
+                if prev_settled:
+                    last_settled = max(prev_settled)
+                    candidates = [
+                        c for c in candidates
+                        if (self._row_epoch(c.get("timestamp")) or 0.0) > last_settled
+                    ]
             if not candidates:
                 continue
 
@@ -14314,8 +14354,50 @@ class MarketService:
             # first, so the earliest unreconciled entry is the correct pairing
             # (the SQL orders by timestamp ASC).
             target = candidates[0]
-            # Lowest fill id of the close order marks the row as reconciled.
+            # Lowest fill id of the (first) close order marks the row as reconciled.
             marker = min(group["fill_ids"], key=lambda f: (len(f), f)) if group["fill_ids"] else None
+            bot_ct = entry_contracts.get(str(target.get("okx_order_id") or "").strip())
+            # ── A close in several orders or parts ──────────────────────
+            # A resting limit TP can fill in parts minutes apart (KAT
+            # 2026-12-21: 483 contracts at 18:37:03, 981 at 18:38:21), and a
+            # TP part can be followed by the stop. Settle the entry only once
+            # its closes cover the bot's contracts, summing every close order
+            # since the entry, or once the position is gone.
+            combined = [group]
+            if bot_ct and group["sz"] < bot_ct * (1.0 - 1e-9):
+                covered = group["sz"]
+                for other in ordered:
+                    if covered >= bot_ct * (1.0 - 1e-9):
+                        break
+                    if (
+                        other is group
+                        or other["inst_id"] != inst_id
+                        or other["side"] != group["side"]
+                        or (other["ts"] or 0.0) < (group["ts"] or 0.0)
+                        or used_fill_ids.intersection(other["fill_ids"])
+                    ):
+                        continue
+                    combined.append(other)
+                    covered += other["sz"]
+                if covered < bot_ct * (1.0 - 1e-9):
+                    entry_side = str(target.get("side") or "").lower()
+                    pos_side = "short" if entry_side == "sell" else "long"
+                    if await self._reconcile_position_open(inst_id, pos_side):
+                        # Rest of the position still open: wait for its close.
+                        continue
+            if len(combined) > 1:
+                group = {
+                    "inst_id": inst_id,
+                    "side": group["side"],
+                    "pnl": sum(g["pnl"] for g in combined),
+                    "fee": (
+                        sum(g["fee"] for g in combined if g["fee"] is not None)
+                        if any(g["fee"] is not None for g in combined) else None
+                    ),
+                    "fill_ids": [f for g in combined for f in g["fill_ids"]],
+                    "ts": group["ts"],
+                    "sz": sum(g["sz"] for g in combined),
+                }
             # ── Bot share of a shared position ───────────────────────────
             # A manual order on the same symbol and side joins the bot's OKX
             # position, and one close (often an algo TP, whose O<digits> id
@@ -14325,7 +14407,6 @@ class MarketService:
             # pro rata by contracts (entry from the row's own order fills).
             row_pnl = group["pnl"]
             row_fee = group["fee"]
-            bot_ct = entry_contracts.get(str(target.get("okx_order_id") or "").strip())
             close_ct = group["sz"]
             share_note = ""
             if bot_ct and close_ct > bot_ct * (1.0 + 1e-9):
@@ -14346,6 +14427,8 @@ class MarketService:
                 )
                 reconciled += 1
                 used_fill_ids.update(group["fill_ids"])
+                if group["ts"] is not None:
+                    settled_ts.setdefault((inst_id, group["side"]), []).append(group["ts"])
                 self._emit_debug(
                     f"Reconciled PnL for {inst_id}: {row_pnl:+.4f} USDT "
                     f"({len(group['fill_ids'])} fill(s), first {marker}, trade {target['id']}"
@@ -14367,7 +14450,37 @@ class MarketService:
         # The entry row was inserted with fee=NULL; once the exchange reports the fill
         # we can store the fee so the fee-card window query counts it promptly.
         entry_fees_stored = 0
+        # One entry order usually fills in several pieces (HUMA 2026-12-21:
+        # five fills, 0.19 USDT in fees). The row stops being a candidate once
+        # a fee is stored, so storing per fill kept only the first piece's fee
+        # (0.01). Sum the fees of each entry order first and store them once.
+        entry_orders: dict[str, dict[str, Any]] = {}
+        single_fills: list[dict[str, Any]] = []
         for fill in fills:
+            raw_pnl = fill.get("pnl") or fill.get("fillPnl") or "0"
+            try:
+                if float(raw_pnl) != 0.0:
+                    continue
+            except (TypeError, ValueError):
+                continue
+            ord_key = str(fill.get("ordId") or "").strip()
+            if not ord_key:
+                single_fills.append(fill)
+                continue
+            merged = entry_orders.get(ord_key)
+            if merged is None:
+                entry_orders[ord_key] = dict(fill)
+                continue
+            try:
+                merged["fee"] = str(float(merged.get("fee") or merged.get("fillFee") or 0.0)
+                                    + float(fill.get("fee") or fill.get("fillFee") or 0.0))
+                merged.pop("fillFee", None)
+            except (TypeError, ValueError):
+                continue
+            ids = [i for i in (merged.get("fillId"), fill.get("fillId")) if i]
+            if ids:
+                merged["fillId"] = min(ids, key=lambda f: (len(str(f)), str(f)))
+        for fill in [*entry_orders.values(), *single_fills]:
             raw_pnl = fill.get("pnl") or fill.get("fillPnl") or "0"
             try:
                 pnl_value = float(raw_pnl)

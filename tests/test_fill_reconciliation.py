@@ -275,6 +275,51 @@ def test_entry_fee_pass_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def test_entry_fee_sums_all_fills_of_the_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """HUMA 2026-12-21: five entry fills; only the first fee (0.0112 of 0.187) was kept."""
+    stored: list[dict[str, Any]] = []
+    rows_with_fee: set[str] = set()
+
+    async def fake_by_order_id(order_id: str, fee_unset_only: bool = False) -> list[dict[str, Any]]:
+        return [] if "huma" in rows_with_fee else [{"id": "huma"}]
+
+    async def fake_update_entry_fee(trade_id: Any, fee: float | None) -> None:
+        stored.append({"trade_id": trade_id, "fee": fee})
+        rows_with_fee.add(trade_id)
+
+    monkeypatch.setattr(market_service_module, "fetch_unreconciled_by_order_id", fake_by_order_id)
+    monkeypatch.setattr(market_service_module, "update_entry_fee", fake_update_entry_fee)
+    fees = ["-0.0112119", "-0.10010625", "-0.016554", "-0.01682415", "-0.0421939"]
+    fills = [
+        {"instId": "HUMA-USDT-SWAP", "side": "sell", "fillId": str(60713052 + i),
+         "clOrdId": "tai21797865168948851bf9", "ordId": "4206476548503810049",
+         "pnl": "0", "fee": fee}
+        for i, fee in enumerate(fees)
+    ]
+    service, _ = _make_service(fills)
+    asyncio.run(service._reconcile_fills())
+    assert len(stored) == 1
+    assert stored[0]["fee"] == pytest.approx(0.18689025)
+
+
+def test_entry_fees_of_different_orders_stay_apart(monkeypatch: pytest.MonkeyPatch) -> None:
+    stored: list[tuple[str, float]] = []
+
+    async def fake_by_order_id(order_id: str, fee_unset_only: bool = False) -> list[dict[str, Any]]:
+        return [{"id": f"row-{order_id}"}]
+
+    async def fake_update_entry_fee(trade_id: Any, fee: float | None) -> None:
+        stored.append((trade_id, fee))
+
+    monkeypatch.setattr(market_service_module, "fetch_unreconciled_by_order_id", fake_by_order_id)
+    monkeypatch.setattr(market_service_module, "update_entry_fee", fake_update_entry_fee)
+    fills = [_entry_fill("1", "tai2a", ordid="A"), _entry_fill("2", "tai2a", ordid="A"),
+             _entry_fill("3", "tai2b", ordid="B")]
+    service, _ = _make_service(fills)
+    asyncio.run(service._reconcile_fills())
+    assert sorted(stored) == [("row-A", pytest.approx(0.0148)), ("row-B", pytest.approx(0.0074))]
+
+
 # ── 4. Close orders as a whole, once, after their entry ───────────────────────
 
 from datetime import datetime, timezone  # noqa: E402
@@ -434,3 +479,101 @@ def test_unknown_entry_size_keeps_okx_pnl(monkeypatch: pytest.MonkeyPatch) -> No
     fills = [f for f in _opn_fills() if f["fillId"] != "e1"]
     updates = _reconcile(monkeypatch, fills, [OPN_ROW])
     assert updates[0]["pnl"] == pytest.approx(7.5646 + 12.54)
+
+
+# ── 6. A close in several orders or parts (limit TP) ──────────────────────────
+
+KAT_ENTRY_TS = datetime(2026, 12, 21, 17, 59, 29, tzinfo=timezone.utc)
+KAT_ENTRY_MS = int(KAT_ENTRY_TS.timestamp() * 1000)
+KAT_ROW = {"id": "kat", "symbol": "KAT-USDT-SWAP", "side": "sell", "timestamp": KAT_ENTRY_TS,
+           "okx_order_id": "4206838879595311105"}
+
+
+def _kat_fill(fill_id: str, side: str, sz: str, pnl: str, fee: str, *, ord_id: str,
+              clordid: str, ts_ms: int) -> dict[str, Any]:
+    return {"instId": "KAT-USDT-SWAP", "side": side, "fillId": fill_id, "tradeId": fill_id,
+            "ordId": ord_id, "clOrdId": clordid, "fillSz": sz, "pnl": pnl, "fee": fee,
+            "ts": str(ts_ms), "posSide": "short"}
+
+
+KAT_ENTRY = _kat_fill("e1", "sell", "1464", "0", "-0.19", ord_id="4206838879595311105",
+                      clordid="tai2179787596776327a2ba", ts_ms=KAT_ENTRY_MS - 1000)
+KAT_TP_1 = _kat_fill("t1", "buy", "483", "2.48230327870539", "-0.02421762",
+                     ord_id="4206838970561376257", clordid="tai2tp179787597095526ca50",
+                     ts_ms=KAT_ENTRY_MS + 37 * 60_000)
+KAT_TP_2 = _kat_fill("t2", "buy", "981", "5.04169672134573", "-0.04918734",
+                     ord_id="4206838970561376257", clordid="tai2tp179787597095526ca50",
+                     ts_ms=KAT_ENTRY_MS + 39 * 60_000)
+
+
+def _reconcile_kat(monkeypatch: pytest.MonkeyPatch, fills: list[dict[str, Any]],
+                   rows: list[dict[str, Any]], *, open_ct: float = 0.0,
+                   used: set[str] = frozenset()) -> list[dict[str, Any]]:
+    updates: list[dict[str, Any]] = []
+
+    async def fake_unreconciled(**kwargs: Any) -> list[dict[str, Any]]:
+        if kwargs.get("same_side"):
+            return []
+        done = {u["trade_id"] for u in updates}
+        return [r for r in rows if r["symbol"] == kwargs["symbol"] and r["id"] not in done]
+
+    async def fake_used(fill_ids: list[str]) -> set[str]:
+        return set(used) & set(fill_ids)
+
+    async def fake_update(**kwargs: Any) -> None:
+        updates.append(kwargs)
+
+    monkeypatch.setattr(market_service_module, "fetch_unreconciled_trades", fake_unreconciled)
+    monkeypatch.setattr(market_service_module, "fetch_used_fill_ids", fake_used)
+    monkeypatch.setattr(market_service_module, "update_trade_pnl", fake_update)
+    service, _ = _make_service(fills)
+
+    async def positions(symbol: str | None = None) -> list[dict[str, Any]]:
+        return [{"instId": "KAT-USDT-SWAP", "posSide": "short", "pos": str(open_ct)},
+                {"instId": "KAT-USDT-SWAP", "posSide": "long", "pos": "0"}]
+
+    service._fetch_positions = positions  # type: ignore[method-assign]
+    asyncio.run(service._reconcile_fills())
+    return updates
+
+
+def test_partial_limit_tp_waits_while_position_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """KAT 2026-12-21: the run between the two TP parts settled +2.48 of +7.52."""
+    assert _reconcile_kat(monkeypatch, [KAT_TP_1, KAT_ENTRY], [KAT_ROW], open_ct=981) == []
+
+
+def test_all_parts_settle_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    updates = _reconcile_kat(monkeypatch, [KAT_TP_2, KAT_TP_1, KAT_ENTRY], [KAT_ROW])
+    assert len(updates) == 1
+    assert updates[0]["pnl"] == pytest.approx(7.524)
+    assert updates[0]["fee"] == pytest.approx(0.07340496)
+
+
+def test_partial_close_settles_once_flat(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The rest closed by an order the bot cannot see (manual): settle what is there."""
+    updates = _reconcile_kat(monkeypatch, [KAT_TP_1, KAT_ENTRY], [KAT_ROW], open_ct=0)
+    assert [u["pnl"] for u in updates] == [pytest.approx(2.48230327870539)]
+
+
+KAT_STOP = _kat_fill("s1", "buy", "981", "-12.9", "-0.12", ord_id="4206838999999999999",
+                     clordid="O4206838999999990000", ts_ms=KAT_ENTRY_MS + 50 * 60_000)
+
+
+def test_tp_part_and_stop_settle_together(monkeypatch: pytest.MonkeyPatch) -> None:
+    updates = _reconcile_kat(monkeypatch, [KAT_STOP, KAT_TP_1, KAT_ENTRY], [KAT_ROW])
+    assert len(updates) == 1
+    assert updates[0]["pnl"] == pytest.approx(2.48230327870539 - 12.9)
+    assert updates[0]["okx_fill_id"] == "t1"
+
+
+def test_rest_of_a_settled_close_never_settles_an_older_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The TP part settled KAT (marker t1); the stop part must not settle an
+    unreconciled row from before that close."""
+    older = {"id": "older", "symbol": "KAT-USDT-SWAP", "side": "sell",
+             "timestamp": datetime(2026, 12, 21, 11, 59, 29, tzinfo=timezone.utc),
+             "okx_order_id": "elsewhere"}
+    updates = _reconcile_kat(monkeypatch, [KAT_STOP, KAT_TP_1, KAT_ENTRY], [older],
+                             used={"t1"})
+    assert updates == []
