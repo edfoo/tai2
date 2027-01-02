@@ -38,6 +38,11 @@ def _service(monkeypatch: pytest.MonkeyPatch, tmp_path, prices: list[float]) -> 
         return next(feed), "ws", 0.1
 
     monkeypatch.setattr(svc, "fetch_trigger_price", _price)
+
+    async def _closed_on_okx(symbol: str) -> bool:
+        return False  # the close is real: _check_launcher confirms it over REST
+
+    monkeypatch.setattr(svc, "_position_open_on_exchange", _closed_on_okx)
     monkeypatch.setattr(wr_shadow, "SHADOW_LOG", tmp_path / "wr_shadow.jsonl")
     svc.set_launcher_config({"mode": "launcher_only", "strategies": {"wick_rejection": {"enabled": True}}})
     svc._last_full_snapshot = {"positions": [], "market_data": {}}

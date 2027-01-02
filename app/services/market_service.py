@@ -605,6 +605,9 @@ class MarketService:
         #   key → f"{strategy_name}:{symbol}"
         #   value → {"side": "long"|"short", "pos_side": str|None, "strategy": str}
         self._launcher_in_position: dict[str, dict[str, Any]] = {}
+        # key → time before which _check_launcher won't re-ask OKX whether a
+        # position missing from the cached list is still open.
+        self._launcher_prune_recheck_after: dict[str, float] = {}
         # Scheduling state (launcher_only mode).
         self._launcher_last_entry_check: float = 0.0
         # on_close mode: symbols that just had a Launcher-close accepted.
@@ -897,59 +900,58 @@ class MarketService:
             return
         arg = message.get("arg") or {}
         channel = arg.get("channel")
-        action = message.get("action", "snapshot")
         data = message.get("data") or []
         if channel == "positions" and isinstance(data, list):
-            if action == "snapshot":
-                # Full replacement — filter zero-pos rows that OKX transiently
-                # includes for recently-closed positions on subscribe.
+            # OKX positions pushes carry no ``action`` field, and an
+            # event-triggered push (an order fill) lists only the positions that
+            # changed.  Replacing the cache with such a push dropped every other
+            # open position (PARTI vanished when LIGHT opened, Jan 2), so only
+            # the first push after (re)connecting — the subscribe snapshot —
+            # sets the cache; every later push is merged into it.
+            if self._latest_positions_raw is None:
+                # Filter zero-pos rows that OKX transiently includes for
+                # recently-closed positions on subscribe.
                 self._latest_positions_raw = [
                     p for p in data
                     if isinstance(p, dict) and self._extract_float(p.get("pos")) != 0
                 ]
-            elif action == "update":
-                if self._latest_positions_raw is None:
-                    self._latest_positions_raw = [
-                        p for p in data
-                        if isinstance(p, dict) and self._extract_float(p.get("pos")) != 0
-                    ]
-                else:
-                    # Upsert by (instId, posSide); remove positions where pos == "0"
-                    key_to_idx: dict[tuple[str, str], int] = {
-                        (str(p.get("instId", "")), str(p.get("posSide", ""))): i
-                        for i, p in enumerate(self._latest_positions_raw)
-                        if isinstance(p, dict)
-                    }
-                    updated: list[dict[str, Any] | None] = list(self._latest_positions_raw)  # type: ignore[assignment]
-                    for entry in data:
-                        if not isinstance(entry, dict):
-                            continue
-                        k = (str(entry.get("instId", "")), str(entry.get("posSide", "")))
-                        pos_val = self._extract_float(entry.get("pos"))
-                        if pos_val is not None and pos_val == 0:
-                            # Position closed — purge from cache and notify if not bot-initiated.
-                            if k in key_to_idx:
-                                _closed_pos = self._latest_positions_raw[key_to_idx[k]]
-                                updated[key_to_idx[k]] = None
-                                _inst = str(entry.get("instId", "")).upper()
-                                _recently_closed_by_bot = (
-                                    time.time() - self._last_bot_close_recorded.get(_inst, 0) < 15
+            else:
+                # Upsert by (instId, posSide); remove positions where pos == "0"
+                key_to_idx: dict[tuple[str, str], int] = {
+                    (str(p.get("instId", "")), str(p.get("posSide", ""))): i
+                    for i, p in enumerate(self._latest_positions_raw)
+                    if isinstance(p, dict)
+                }
+                updated: list[dict[str, Any] | None] = list(self._latest_positions_raw)  # type: ignore[assignment]
+                for entry in data:
+                    if not isinstance(entry, dict):
+                        continue
+                    k = (str(entry.get("instId", "")), str(entry.get("posSide", "")))
+                    pos_val = self._extract_float(entry.get("pos"))
+                    if pos_val is not None and pos_val == 0:
+                        # Position closed — purge from cache and notify if not bot-initiated.
+                        if k in key_to_idx:
+                            _closed_pos = self._latest_positions_raw[key_to_idx[k]]
+                            updated[key_to_idx[k]] = None
+                            _inst = str(entry.get("instId", "")).upper()
+                            _recently_closed_by_bot = (
+                                time.time() - self._last_bot_close_recorded.get(_inst, 0) < 15
+                            )
+                            self._emit_debug(
+                                f"[alert] WS pos=0 for {_inst}: "
+                                f"recently_closed_by_bot={_recently_closed_by_bot}",
+                                mirror_logger=False,
+                            )
+                            if not _recently_closed_by_bot and isinstance(_closed_pos, dict):
+                                asyncio.create_task(
+                                    self._notify_ws_position_closed(_closed_pos, entry),
+                                    name=f"ws-close-notify-{_inst}",
                                 )
-                                self._emit_debug(
-                                    f"[alert] WS pos=0 for {_inst}: "
-                                    f"recently_closed_by_bot={_recently_closed_by_bot}",
-                                    mirror_logger=False,
-                                )
-                                if not _recently_closed_by_bot and isinstance(_closed_pos, dict):
-                                    asyncio.create_task(
-                                        self._notify_ws_position_closed(_closed_pos, entry),
-                                        name=f"ws-close-notify-{_inst}",
-                                    )
-                        elif k in key_to_idx:
-                            updated[key_to_idx[k]] = entry
-                        else:
-                            updated.append(entry)
-                    self._latest_positions_raw = [p for p in updated if p is not None]  # type: ignore[misc]
+                    elif k in key_to_idx:
+                        updated[key_to_idx[k]] = entry
+                    else:
+                        updated.append(entry)
+                self._latest_positions_raw = [p for p in updated if p is not None]  # type: ignore[misc]
             self._emit_debug(
                 f"Private WS: positions cache updated ({len(self._latest_positions_raw)} records)",
                 mirror_logger=False,
@@ -4438,6 +4440,8 @@ class MarketService:
 
     # Seconds after an entry before _check_launcher may drop its tracking.
     _LAUNCHER_PRUNE_GRACE_SECONDS = 60.0
+    # After OKX says a missing position is still open, wait this long before asking again.
+    _LAUNCHER_PRUNE_RECHECK_SECONDS = 15.0
 
     async def _check_launcher(self) -> None:
         """Update Launcher position-tracking state for the scheduler's on_close trigger.
@@ -4475,6 +4479,28 @@ class MarketService:
                 _opened = self._extract_float((self._launcher_in_position.get(strat_key) or {}).get("opened_at"))
                 if _opened and time.time() - _opened < self._LAUNCHER_PRUNE_GRACE_SECONDS:
                     continue
+                # The cached list can miss an open position: confirm over REST
+                # before dropping it.  Dropping it cost PARTI and JELLYJELLY
+                # their WR exits (the general time stop closed them instead).
+                _now = time.time()
+                if _now < self._launcher_prune_recheck_after.get(strat_key, 0.0):
+                    continue
+                try:
+                    _still_open = await self._position_open_on_exchange(_sym)
+                except Exception as exc:
+                    self._emit_debug(f"Launcher: {strat_key} open check failed: {exc}")
+                    _still_open = None
+                if _still_open is not False:
+                    self._launcher_prune_recheck_after[strat_key] = (
+                        _now + self._LAUNCHER_PRUNE_RECHECK_SECONDS
+                    )
+                    self._emit_debug(
+                        f"Launcher: {strat_key} missing from the positions list but "
+                        f"{'still open on OKX' if _still_open else 'not confirmed closed'} "
+                        f"— keeping tracking"
+                    )
+                    continue
+                self._launcher_prune_recheck_after.pop(strat_key, None)
                 self._emit_debug(f"Launcher: {strat_key} no longer in positions — clearing tracking")
                 self._launcher_in_position.pop(strat_key, None)
                 if _parts[0] == "wick_rejection":

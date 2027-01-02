@@ -369,28 +369,127 @@ class TestPositionOpenOnExchange:
         assert asyncio.run(service._position_open_on_exchange(SYMBOL)) is None
 
 
-class TestLauncherPruneGrace:
-    def _prune(self, opened_ago: float) -> MarketService:
-        service, _, _ = _service(FakeTradeApi())
-        service._launcher_config = {"mode": "launcher_only"}
-        service._last_full_snapshot = {"positions": []}  # taken before the fill
-        key = f"wick_rejection:{SYMBOL}"
-        service._launcher_in_position[key] = {
-            "side": "short", "strategy": "wick_rejection", "opened_at": time.time() - opened_ago,
-        }
-        _seed(service, "limit")
+class TestLauncherPrune:
+    """``_check_launcher`` drops a launcher position missing from the cached
+    list only once OKX confirms it closed (PARTI, Jan 2: the cached list lost
+    it when LIGHT opened, and the general time stop closed it)."""
+
+    def _prune(self, opened_ago: float, open_on_okx: Any = False,
+               service: MarketService | None = None) -> tuple[MarketService, list[str]]:
+        asked: list[str] = []
+        if service is None:
+            service, _, _ = _service(FakeTradeApi())
+            service._launcher_config = {"mode": "launcher_only"}
+            service._last_full_snapshot = {"positions": []}
+            key = f"wick_rejection:{SYMBOL}"
+            service._launcher_in_position[key] = {
+                "side": "short", "strategy": "wick_rejection", "opened_at": time.time() - opened_ago,
+            }
+            _seed(service, "limit")
+
+        async def fake_open(symbol: str) -> bool | None:
+            asked.append(symbol)
+            if isinstance(open_on_okx, Exception):
+                raise open_on_okx
+            return open_on_okx
+
+        service._position_open_on_exchange = fake_open  # type: ignore[method-assign]
         asyncio.run(service._check_launcher())
+        return service, asked
+
+    @staticmethod
+    def _tracked(service: MarketService) -> bool:
+        return f"wick_rejection:{SYMBOL}" in service._launcher_in_position
+
+    def test_fresh_entry_is_kept_without_asking(self) -> None:
+        service, asked = self._prune(3.0)
+        assert self._tracked(service) and SYMBOL in service._trade_mgmt_state
+        assert asked == []
+
+    def test_confirmed_closed_is_pruned(self) -> None:
+        service, asked = self._prune(120.0, open_on_okx=False)
+        assert asked[0] == SYMBOL  # then the limit-TP cleanup asks again
+        assert not self._tracked(service)
+        assert SYMBOL not in service._trade_mgmt_state
+
+    def test_still_open_on_okx_is_kept(self) -> None:
+        service, _ = self._prune(7200.0, open_on_okx=True)
+        assert self._tracked(service)
+        state = service._trade_mgmt_state[SYMBOL]
+        assert state.get("strategy_exit")  # WR exits intact, no general time stop
+
+    @pytest.mark.parametrize("answer", [None, RuntimeError("timeout")])
+    def test_unconfirmed_is_kept(self, answer: Any) -> None:
+        service, _ = self._prune(7200.0, open_on_okx=answer)
+        assert self._tracked(service) and SYMBOL in service._trade_mgmt_state
+
+    def test_recheck_is_throttled(self) -> None:
+        service, asked = self._prune(7200.0, open_on_okx=True)
+        assert asked == [SYMBOL]
+        service, asked = self._prune(7200.0, open_on_okx=False, service=service)
+        assert asked == [] and self._tracked(service)  # within the recheck window
+        service._launcher_prune_recheck_after[f"wick_rejection:{SYMBOL}"] = 0.0
+        service, asked = self._prune(7200.0, open_on_okx=False, service=service)
+        assert asked[0] == SYMBOL and not self._tracked(service)
+        assert f"wick_rejection:{SYMBOL}" not in service._launcher_prune_recheck_after
+
+
+class TestPrivateWsPositionsCache:
+    """OKX positions pushes have no ``action`` field and an order-triggered
+    push lists only the changed position: it must be merged, not replace
+    the cache."""
+
+    @staticmethod
+    def _pos(inst: str, pos: str, side: str = "short") -> dict[str, Any]:
+        return {"instId": inst, "posSide": side, "pos": pos, "avgPx": "1"}
+
+    def _push(self, service: MarketService, data: list[dict[str, Any]], **extra: Any) -> None:
+        service._private_ws_patch_pending = True  # no patch task
+        msg = {"arg": {"channel": "positions", "instType": "SWAP"}, "data": data, **extra}
+
+        async def run() -> None:
+            service._handle_private_ws_message(msg)
+
+        asyncio.run(run())
+
+    def _held(self, service: MarketService) -> dict[str, str]:
+        return {p["instId"]: p["pos"] for p in service._latest_positions_raw or []}
+
+    def _service(self) -> MarketService:
+        service, _, _ = _service(FakeTradeApi())
         return service
 
-    def test_fresh_entry_is_kept(self) -> None:
-        service = self._prune(3.0)
-        assert f"wick_rejection:{SYMBOL}" in service._launcher_in_position
-        assert SYMBOL in service._trade_mgmt_state
+    def test_first_push_sets_the_cache(self) -> None:
+        service = self._service()
+        assert service._latest_positions_raw is None
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "1306"), self._pos("OLD-USDT-SWAP", "0")])
+        assert self._held(service) == {"PARTI-USDT-SWAP": "1306"}
 
-    def test_old_entry_is_pruned(self) -> None:
-        service = self._prune(120.0)
-        assert f"wick_rejection:{SYMBOL}" not in service._launcher_in_position
-        assert SYMBOL not in service._trade_mgmt_state
+    @pytest.mark.parametrize("extra", [{}, {"action": "snapshot"}, {"action": "update"}])
+    def test_new_entry_push_keeps_other_positions(self, extra: dict[str, Any]) -> None:
+        service = self._service()
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "1306")])
+        self._push(service, [self._pos("LIGHT-USDT-SWAP", "1245")], **extra)
+        assert self._held(service) == {"PARTI-USDT-SWAP": "1306", "LIGHT-USDT-SWAP": "1245"}
+
+    def test_changed_position_is_replaced(self) -> None:
+        service = self._service()
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "1306"), self._pos("LIGHT-USDT-SWAP", "1245")])
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "483")])
+        assert self._held(service) == {"PARTI-USDT-SWAP": "483", "LIGHT-USDT-SWAP": "1245"}
+
+    def test_closed_position_is_removed(self) -> None:
+        service = self._service()
+        service._last_bot_close_recorded["PARTI-USDT-SWAP"] = time.time()  # no close alert
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "1306"), self._pos("LIGHT-USDT-SWAP", "1245")])
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "0")])
+        assert self._held(service) == {"LIGHT-USDT-SWAP": "1245"}
+
+    def test_same_symbol_other_side_is_separate(self) -> None:
+        service = self._service()
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "1306", "short")])
+        self._push(service, [self._pos("PARTI-USDT-SWAP", "10", "long")])
+        assert len(service._latest_positions_raw or []) == 2
 
 
 class TestLiveFallbackStop:
